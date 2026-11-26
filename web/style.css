@@ -1527,6 +1527,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
   margin-right: 2px;
 }
 .shape-check input[type="checkbox"] { display: none; }
+/* 笔触式算法下矩形/三角形不可用：整块变淡、不可点 */
+.shape-check:has(input[type="checkbox"]:disabled) { opacity: 0.45; cursor: not-allowed; }
+.shape-check:has(input[type="checkbox"]:disabled):hover { background: transparent; }
 .shape-icon { font-size: 16px; line-height: 1; }
 
 /* ============================================================

@@ -372,6 +372,68 @@
 
   /* ================= 本地模式 ================= */
 
+  const algorithmToggle = $("algorithmToggle");
+  const algorithmHint = $("algorithmHint");
+
+  function isStrokeAlgorithm() {
+    return isLocalMode() && Boolean(algorithmToggle && algorithmToggle.dataset.algorithm === "stroke");
+  }
+
+  function setAlgorithm(name) {
+    if (!algorithmToggle) return;
+    algorithmToggle.dataset.algorithm = name === "stroke" ? "stroke" : "wasm";
+    algorithmToggle.querySelectorAll(".seg-btn").forEach((button) => {
+      button.classList.toggle("active", button.dataset.algorithm === algorithmToggle.dataset.algorithm);
+    });
+    try { localStorage.setItem("shaper.algorithm", algorithmToggle.dataset.algorithm); } catch (error) { /* ignore */ }
+    // 走完整的 updateEngineUi：算法区、图元复选框、引擎状态（切回经典时要重新预热 WASM 池）一起刷新
+    updateEngineUi();
+  }
+
+  /* 笔触式只用椭圆：禁用矩形/三角形复选框并取消勾选；切回经典算法时恢复之前的勾选 */
+  const shapeMemory = new Map(); // input id → 切到笔触式之前的勾选状态
+
+  function updateAlgorithmUi() {
+    const stroke = isStrokeAlgorithm();
+    if (algorithmToggle) algorithmToggle.hidden = !isLocalMode();
+    if (algorithmHint) {
+      algorithmHint.hidden = !isLocalMode();
+      algorithmHint.textContent = stroke
+        ? "笔触式：由粗到细沿轮廓行笔，带手绘质感，速度快百倍以上；同等图元数下保真度略低于经典算法，只使用椭圆。"
+        : "经典：随机撒点 + 爬山搜索（WASM，多核并行），保真度最高，图元多时耗时较长。";
+    }
+    let shapesChanged = false;
+    ["shapeRect", "shapeTriangle"].forEach((id) => {
+      const input = $(id);
+      if (!input) return;
+      if (stroke) {
+        if (!input.disabled) {
+          shapeMemory.set(id, input.checked);
+          shapesChanged = true;
+        }
+        input.disabled = true;
+        if (input.checked) shapesChanged = true;
+        input.checked = false;
+      } else if (input.disabled) {
+        input.disabled = false;
+        input.checked = Boolean(shapeMemory.get(id));
+        shapesChanged = true;
+      }
+    });
+    syncShapeLabels();
+    if (shapesChanged) updatePrimitivesJson();
+    const shapeHint = $("shapeHint");
+    if (shapeHint) {
+      shapeHint.textContent = stroke
+        ? "笔触式算法只使用椭圆（沿笔触方向排列的细长椭圆），矩形与三角形不可用。"
+        : "默认只启用圆形；需要时再叠加矩形或三角形。";
+    }
+    if (engineBadge) {
+      engineBadge.textContent = !isLocalMode() ? "云端引擎" : (stroke ? "本地引擎 · 笔触式" : "本地引擎 · WASM");
+      engineBadge.dataset.mode = isLocalMode() ? "local" : "cloud";
+    }
+  }
+
   function updateEngineUi() {
     if (localOnly && localModeToggle) {
       // LOCAL_ONLY：云端拟合被服务端禁用，开关锁定在本地模式
@@ -383,10 +445,6 @@
     updateUploadWarning();
     try { localStorage.setItem("shaper.localMode", on ? "1" : "0"); } catch (error) { /* ignore */ }
 
-    if (engineBadge) {
-      engineBadge.textContent = on ? "本地引擎 · WASM" : "云端引擎";
-      engineBadge.dataset.mode = on ? "local" : "cloud";
-    }
     if (engineHint) {
       if (localOnly) {
         engineHint.textContent = "仅本地模式（LOCAL_ONLY）：云端拟合已禁用。";
@@ -407,11 +465,14 @@
 
     if (!on && localProgress) localProgress.hidden = true;
 
-    if (on && window.LocalFit) {
+    updateAlgorithmUi();
+
+    // 笔触式是纯 JS，不必等 WASM 池就绪；经典算法才预热 WASM 池
+    if (on && window.LocalFit && !isStrokeAlgorithm()) {
       if (engineStatusText) engineStatusText.textContent = "本地引擎加载中…（首次约几秒）";
       window.LocalFit.ensureReady().then((ready) => {
         if (!engineStatusText) return;
-        if (!isLocalMode()) return;
+        if (!isLocalMode() || isStrokeAlgorithm()) return;
         const workers = window.LocalFit.readyWorkerCount ? window.LocalFit.readyWorkerCount() : 1;
         engineStatusText.textContent = ready
           ? (workers > 1 ? `本地引擎就绪（${workers} 核并行）` : "本地引擎就绪")
@@ -419,6 +480,9 @@
         if (engineStatus) engineStatus.dataset.state = ready ? "ready" : "error";
       });
       if (engineStatus) engineStatus.dataset.state = "loading";
+    } else if (on && engineStatusText) {
+      engineStatusText.textContent = "笔触式引擎就绪（纯 JavaScript，单线程）";
+      if (engineStatus) engineStatus.dataset.state = "ready";
     }
   }
 
@@ -439,6 +503,7 @@
       ? Math.max(40, Math.min(maxPrimitives, manualPrims))
       : Math.max(40, Math.min(maxPrimitives, Number.isFinite(sliderPrims) ? sliderPrims : 400));
     const alphaPercent = Number.parseFloat(($("outputAlpha") || {}).value);
+    const stroke = isStrokeAlgorithm();
     const config = {
       mode: "fill",
       num_primitives: numPrimitives,
@@ -450,7 +515,9 @@
       output_alpha:
         (Number.isFinite(alphaPercent) ? Math.max(0, Math.min(100, alphaPercent)) : 100) / 100,
       enable_png_mode: Boolean($("enablePngMode") && $("enablePngMode").checked),
-      allowed_shapes: readAllowedShapes(),
+      // 云端没有笔触式实现：非本地模式一律走经典算法
+      algorithm: stroke ? "stroke" : "wasm",
+      allowed_shapes: stroke ? ["circle"] : readAllowedShapes(),
       primitives: JSON.parse((hiddenPrimitives && hiddenPrimitives.value) || "[]"),
       origin: { type: "center" },
     };
@@ -509,8 +576,15 @@
 
     try {
       setLocalProgress("本地引擎准备中…", 0);
-      const { result, sourceBlob, maskBase64 } = await window.LocalFit.fitOne(file, config, (done, total) => {
-        setLocalProgress(`正在拟合（${done}/${total} 图元）`, (done / total) * 100);
+      const stroke = config.algorithm === "stroke";
+      const { result, sourceBlob, maskBase64 } = await window.LocalFit.fitOne(file, config, (done, total, layer) => {
+        if (stroke) {
+          // 笔触式：进度按图元数计，同时标出当前笔宽层级（由粗到细）
+          const layerText = Number.isFinite(layer) ? ` · 第 ${Number(layer) + 1} 层` : "";
+          setLocalProgress(`正在绘制笔触（${done}/${total} 图元${layerText}）`, (done / total) * 100);
+        } else {
+          setLocalProgress(`正在拟合（${done}/${total} 图元）`, (done / total) * 100);
+        }
       });
       // 寄存只传 elements（弱网下自动 gzip），源图与蒙版都走本地缓存
       const registerStartedAt = performance.now();
@@ -557,6 +631,17 @@
 
   if (localModeToggle) {
     localModeToggle.addEventListener("change", updateEngineUi);
+  }
+
+  // 算法偏好只对本地模式生效；云端模式隐藏切换并在 buildUnifiedConfig 里强制回经典算法
+  if (algorithmToggle) {
+    try {
+      const saved = localStorage.getItem("shaper.algorithm");
+      if (saved === "stroke") algorithmToggle.dataset.algorithm = "stroke";
+    } catch (error) { /* ignore */ }
+    algorithmToggle.querySelectorAll(".seg-btn").forEach((button) => {
+      button.addEventListener("click", () => setAlgorithm(button.dataset.algorithm));
+    });
   }
 
   function attachClassicGia(file) {

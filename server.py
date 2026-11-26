@@ -58,6 +58,8 @@ def _compute_web_asset_version():
         os.path.join(WEB_DIR, "style.css"),
         os.path.join(WEB_DIR, "upload.js"),
         os.path.join(WEB_DIR, "local_fit.js"),
+        os.path.join(WEB_DIR, "stroke_engine.js"),
+        os.path.join(WEB_DIR, "stroke_worker.js"),
         os.path.join(WEB_DIR, "app.js"),
         os.path.join(WEB_DIR, "clipboard.js"),
     ]
@@ -393,6 +395,11 @@ PAGE_UPLOAD = r"""<!DOCTYPE html>
                   </div>
                 </div>
                 <p class="hint" id="engineHint">{% if local_only %}仅本地模式（LOCAL_ONLY）：云端拟合已禁用。{% else %}云端模式：由服务器完成拟合计算。{% endif %}</p>
+                <div class="seg-toggle" id="algorithmToggle" data-algorithm="wasm" hidden aria-label="本地拟合算法">
+                  <button type="button" class="seg-btn active" data-algorithm="wasm" title="随机撒点 + 爬山搜索（WASM）">经典</button>
+                  <button type="button" class="seg-btn" data-algorithm="stroke" title="由粗到细沿轮廓行笔（纯 JavaScript）">笔触式</button>
+                </div>
+                <p class="hint" id="algorithmHint" hidden></p>
                 <div class="engine-status" id="engineStatus" hidden>
                   <span class="engine-status-dot"></span>
                   <span id="engineStatusText">本地引擎加载中…</span>
@@ -750,7 +757,12 @@ PAGE_RESULT = r"""<!DOCTYPE html>
         </table></div>
       </section>
 
-      {% if not local_only %}
+      {% if cfg_stroke and not local_only %}
+      <section class="panel-section" id="retrySectionFill">
+        <h3>重新处理</h3>
+        <p class="hint">笔触式算法只在浏览器本地运行，服务端无法重跑；要换参数请回到上传页用本地模式重新生成。</p>
+      </section>
+      {% elif not local_only %}
       <section class="panel-section" id="retrySectionFill">
         <h3>重新处理</h3>
         <form action="/retry/{{ task_id }}" method="POST">
@@ -972,6 +984,9 @@ def retry(tid):
     # 本地任务源图可能尚未后台补传完成，此时无法在服务端重跑
     if old_task.get("local") and not old_task.get("image_ready"):
         return "原图尚未上传完成，暂时无法重新处理，请稍后再试", 409
+    # 笔触式算法只在浏览器里实现，云端重跑会悄悄换成经典算法：明确拒绝而不是给出另一种结果
+    if old_task.get("config", {}).get("algorithm") == "stroke":
+        return "笔触式算法只在浏览器本地运行，请在本地模式重新生成", 403
 
     old_cfg = old_task.get("config", {})
     mode = old_cfg.get("mode", "fill")
@@ -1173,6 +1188,7 @@ def result(tid):
         cfg_np=cfg.get("num_primitives", 400),
         cfg_scale=cfg.get("image_scale", 1.0),
         cfg_alpha=int(cfg.get("output_alpha", 1.0) * 100),
+        cfg_stroke=cfg.get("algorithm") == "stroke",
         local_only=1 if LOCAL_ONLY else 0,
         max_primitives=MAX_PRIMITIVES,
     )

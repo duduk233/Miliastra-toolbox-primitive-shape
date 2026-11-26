@@ -333,6 +333,16 @@
     return { rgba, alpha };
   }
 
+  /* 笔触引擎的输入：**直通** RGBA，既不做 alpha 压缩，也不预合成白底。
+   * prepareTarget 是给 Go primitive 调的：它把 RGB 预先合成到白底、并按 floor+gamma 压缩 alpha
+   * （让不透明度更接近 0/1，便于用少量图元拟合）。笔触引擎这两件都不需要——它内部按 alpha 预乘
+   * 再合成，alpha 本身就是逐枚椭圆求均值拟合出来的。喂压缩过的 alpha 等于先把半透明当更透明，
+   * 导出后整体发白（demo 实测 28.95 → 26.55 dB）；喂预合成过的 RGB 又等于合成两遍（再低 0.2 dB）。
+   * 不透明模式两者本来就等价（alpha 恒为 255）。 */
+  function prepareStrokeTarget(imageData) {
+    return new Uint8ClampedArray(imageData.data);
+  }
+
   function hasTransparentAlpha(imageData) {
     const data = imageData.data;
     for (let i = 3; i < data.length; i += 4) {
@@ -341,14 +351,70 @@
     return false;
   }
 
-  function computeWorkSize(fullW, fullH, detailScale) {
+  function computeWorkSize(fullW, fullH, detailScale, maxSide) {
     const fullMax = Math.max(fullW, fullH);
-    const canvasLimit = Math.max(16, Math.min(Math.round(fullMax * detailScale), fullMax, 2048));
+    const limit = maxSide || 2048;
+    const canvasLimit = Math.max(16, Math.min(Math.round(fullMax * detailScale), fullMax, limit));
     const ratio = Math.min(1, canvasLimit / Math.max(fullMax, 1));
     return {
       width: Math.max(1, Math.round(fullW * ratio)),
       height: Math.max(1, Math.round(fullH * ratio)),
     };
+  }
+
+  /* ------- 笔触式引擎（纯 JS，单 Worker，无需加载 WASM） ------- */
+
+  const STROKE_WORKER_MAX_SIDE = 1024; // 引擎耗时 ∝ 像素数 × 层数，超过 1024 边长会明显变慢
+
+  function runStrokeEngine(config, rgba, onProgress) {
+    return new Promise((resolve, reject) => {
+      const worker = new Worker("/web/stroke_worker.js");
+      const timeout = setTimeout(() => {
+        worker.terminate();
+        reject(new Error("笔触式引擎响应超时"));
+      }, 30 * 60 * 1000);
+      const settle = (fn) => (value) => {
+        clearTimeout(timeout);
+        worker.terminate();
+        fn(value);
+      };
+      const ok = settle(resolve);
+      const fail = settle(reject);
+      worker.onmessage = (event) => {
+        const data = event.data || {};
+        if (data.type === "progress") {
+          if (onProgress) onProgress(data.done, data.total, data.layer);
+          return;
+        }
+        if (data.type === "done") {
+          ok(data);
+          return;
+        }
+        if (data.type === "error") {
+          fail(new Error(data.message || "笔触式引擎出错"));
+        }
+      };
+      worker.onerror = (event) => fail(new Error(event.message || "笔触式 Worker 错误"));
+      worker.postMessage({ type: "fit", config, rgba: rgba }, [rgba.buffer]);
+    });
+  }
+
+  /* 引擎输出的工作分辨率蒙版（255 = 前景）→ 与 WASM maskPNG 同样的灰度画布 */
+  function maskToCanvas(mask, width, height) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    const image = ctx.createImageData(width, height);
+    for (let i = 0; i < width * height; i++) {
+      const v = mask[i];
+      image.data[i * 4] = v;
+      image.data[i * 4 + 1] = v;
+      image.data[i * 4 + 2] = v;
+      image.data[i * 4 + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+    return canvas;
   }
 
   /* ------- results_to_elements 的 JS 复刻 ------- */
@@ -488,10 +554,13 @@
 
   async function fitOne(file, rawConfig, onProgress) {
     if (engineBusy) throw new Error("本地引擎正忙");
-    const ready = await ensureReady();
-    if (!ready) {
-      const reason = (pool.find((slot) => slot.bootError) || {}).bootError || "未知错误";
-      throw new Error("本地引擎加载失败：" + reason);
+    // 笔触式算法是纯 JS，不需要等待 WASM 池就绪
+    if ((rawConfig || {}).algorithm !== "stroke") {
+      const ready = await ensureReady();
+      if (!ready) {
+        const reason = (pool.find((slot) => slot.bootError) || {}).bootError || "未知错误";
+        throw new Error("本地引擎加载失败：" + reason);
+      }
     }
     engineBusy = true;
     try {
@@ -503,6 +572,7 @@
 
   async function fitOneInner(file, rawConfig, onProgress) {
     const config = { ...(rawConfig || {}) };
+    const useStroke = config.algorithm === "stroke";
     const startedAt = performance.now();
     const image = await loadImageFromFile(file);
     const fullW = image.naturalWidth;
@@ -519,7 +589,7 @@
 
     // 工作分辨率
     const detailScale = Math.max(0.25, Number(config.detail_scale) || 1.0);
-    const work = computeWorkSize(fullW, fullH, detailScale);
+    const work = computeWorkSize(fullW, fullH, detailScale, useStroke ? STROKE_WORKER_MAX_SIDE : 2048);
     const workCanvas = drawToCanvas(image, work.width, work.height, null);
     const workImageData = workCanvas.getContext("2d").getImageData(0, 0, work.width, work.height);
     const { rgba, alpha } = prepareTarget(workImageData, transparentOutput);
@@ -532,17 +602,28 @@
       work_w: work.width,
       work_h: work.height,
       num_primitives: Math.max(1, Number(config.num_primitives) || 400),
-      allowed_shapes: config.allowed_shapes || ["circle"],
+      // 笔触式只用椭圆；矩形/三角形对「沿等照度线行笔」没有意义
+      allowed_shapes: useStroke ? ["circle"] : (config.allowed_shapes || ["circle"]),
       transparent: transparentOutput,
       mask_threshold: Math.max(1, Math.min(254, Number(config.mask_threshold) || 127)),
+      seed: Number(config.stroke_seed) || 1,
     };
 
-    const readySlots = pool.filter((slot) => slot.ready);
-    const resultJson = readySlots.length > 1
-      ? await runDistributed(readySlots, wasmConfig, rgba, alpha, onProgress)
-      : await runOneShot(readySlots[0], wasmConfig, rgba, alpha, onProgress);
-    const fit = JSON.parse(resultJson);
-    if (fit.error) throw new Error(fit.error);
+    let fit;
+    let strokeMask = null;
+    if (useStroke) {
+      const data = await runStrokeEngine(wasmConfig, prepareStrokeTarget(workImageData), onProgress);
+      fit = JSON.parse(data.json);
+      if (fit.error) throw new Error(fit.error);
+      strokeMask = data.mask;
+    } else {
+      const readySlots = pool.filter((slot) => slot.ready);
+      const resultJson = readySlots.length > 1
+        ? await runDistributed(readySlots, wasmConfig, rgba, alpha, onProgress)
+        : await runOneShot(readySlots[0], wasmConfig, rgba, alpha, onProgress);
+      fit = JSON.parse(resultJson);
+      if (fit.error) throw new Error(fit.error);
+    }
 
     // ------- 组装与后端一致的结果对象 -------
     const unitScale = Math.max(0.1, Number(config.image_scale) || 1.0);
@@ -587,7 +668,8 @@
       image_size: { width: fullW, height: fullH },
       config: {
         mode: "fill",
-        engine: "primitive-wasm",
+        engine: useStroke ? "stroke-js" : "primitive-wasm",
+        algorithm: useStroke ? "stroke" : "wasm",
         fill_variant: transparentOutput ? "png" : "mask",
         enable_png_mode: enablePngMode,
         source_is_png: pngSource,
@@ -612,9 +694,10 @@
       elements: elements,
       image_base64: null,
       preview_base64: null,
-      mask_base64: maskEnabled ? fit.mask_png || null : null,
+      mask_base64: maskEnabled ? (fit.mask_png || null) : null,
       elapsed_seconds: 0,
     };
+    if (fit.stats) result.stats = fit.stats;
 
     // 目标分辨率
     let outW = fullW;
@@ -634,11 +717,17 @@
     result.image_base64 = null;
     result.preview_base64 = null;
 
+    // 蒙版重编码为结果页尺寸的 PNG：WASM 给的是 base64 图，笔触式给的是工作分辨率灰度画布
+    let maskSource = null;
     if (result.mask_base64) {
-      const maskImage = await base64ToImage(result.mask_base64);
-      result.mask_base64 = await canvasToPngBase64(maskImage, outW, outH, "#000000");
+      maskSource = await base64ToImage(result.mask_base64);
+    } else if (strokeMask) {
+      maskSource = maskToCanvas(strokeMask, work.width, work.height);
     }
-    const maskBase64 = result.mask_base64;
+    let maskBase64 = null;
+    if (maskSource) {
+      maskBase64 = await canvasToPngBase64(maskSource, outW, outH, "#000000");
+    }
     result.mask_base64 = null;
 
     result.elapsed_seconds = Math.round(((performance.now() - startedAt) / 1000) * 100) / 100;

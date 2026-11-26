@@ -7,7 +7,9 @@
 ```
 web/
 ├── upload.js     # 上传页逻辑（图元/参数表单、预设、本地模式开关、GIA 转换工具）
-├── local_fit.js  # 本地模式：WASM 分布式拟合、结果组装、/register_result
+├── local_fit.js  # 本地模式：WASM 分布式拟合 / 笔触式拟合、结果组装、/register_result
+├── stroke_engine.js  # 笔触式拟合引擎（纯 JavaScript，无 DOM / 无 WASM；可在 Node 里 require 做测试）
+├── stroke_worker.js  # 笔触式 Web Worker（fit → progress* → done）
 ├── app.js        # 结果页交互脚本（Canvas 渲染、悬浮/选中、导出等）
 ├── clipboard.js  # 浏览器 / WebView2 共用的剪贴板封装
 ├── style.css     # 全局样式（三栏布局、面板、按钮、Canvas 区域等）
@@ -49,7 +51,9 @@ open http://127.0.0.1:5555
 
 ### 上传页 `/`
 
-- **本地模式**：顶部开关；开启后拟合在浏览器内用 WebAssembly 完成（单图处理），不上传图片到服务端
+- **本地模式**：顶部开关；开启后拟合在浏览器内完成（单图处理），不上传图片到服务端。开启后可在「经典 / 笔触式」之间切换算法：
+  - **经典**：WebAssembly（Go primitive，多实例并行），保真度最高，图元多时耗时较长
+  - **笔触式**：纯 JavaScript（`stroke_engine.js`），由粗到细沿轮廓行笔、带手绘质感，只使用椭圆，速度快百倍以上；同等图元数下保真度略低。结果页的「重新处理」对笔触式任务不可用（云端没有该算法）
 - **图片上传**：拖放、点击或 Ctrl+V 粘贴，支持预览
 - **图元类型**：勾选启用圆形 / 矩形 / 三角形（默认仅圆形）
 - **填充参数**：图元数量（40–1200 滑杆，最多 5000；滑杆到顶时提示改用输入框）、输出尺寸（按比例缩放 / 指定分辨率 16–4096）、透明度、PNG 模式

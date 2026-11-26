@@ -26,9 +26,13 @@
 │   ├── go.mod                # 独立 module（replace 指向 third_party/primitive）
 │   └── test_node.mjs         # Node 冒烟测试
 │
+├── test_stroke_engine.mjs   # 笔触式引擎 + Worker 协议的 Node 测试（node test_stroke_engine.mjs）
+│
 ├── web/
 │   ├── upload.js             # 上传页逻辑 + 本地模式
 │   ├── local_fit.js          # 本地模式客户端（预处理、结果组装、/register_result）
+│   ├── stroke_engine.js      # 笔触式拟合引擎（纯 JS，无 DOM/WASM；UMD，可在 Node 里 require）
+│   ├── stroke_worker.js      # 笔触式 Web Worker（fit/progress/done 协议）
 │   ├── app.js                # 结果页 Canvas 交互
 │   ├── style.css             # 全局样式
 │   ├── wasm/
@@ -126,6 +130,25 @@ Lua 导出复用同一套客户端运行时：每个图元实例化一个图片�
 - 重新构建：`cd wasm && GOOS=js GOARCH=wasm go build -ldflags="-s -w" -o ../web/wasm/primitive.wasm .`（需 Go ≥ 1.25，`wasm_exec.js` 必须与编译版本一致）
 
 - 本地结果经 `web/local_fit.js` 组装成与后端一致的结构后 POST `/register_result`，结果页与导出链路完全复用
+
+### 本地算法切换：经典（WASM）/ 笔触式（JS）
+
+- 本地模式卡片里有「经典 / 笔触式」分段按钮（`#algorithmToggle`，`localStorage: shaper.algorithm`）；云端模式隐藏且强制 `algorithm: "wasm"`（云端没有笔触式实现）
+- **笔触式** = `web/stroke_engine.js`，纯 JavaScript、单 Worker、不用加载 WASM。Hertzmann 式过程：由粗到细按笔宽分层（`wMax = clamp(短边/6, 12, 40)`，逐层 ÷1.7 到 1.5），每笔落在该尺度误差图最大处，用结构张量方向场沿等照度线行笔，笔触 = 沿路径排列的细长椭圆，颜色取覆盖区域目标均值（平方误差最优常数色），再对每枚椭圆做坐标下降精修（`refineStamp`：短轴/长轴/角度/中心）。只有确实降低误差的椭圆才保留并计入预算
+- 换层是**单调阶梯**：每层画到无值得画（误差峰值 ≤ `stopError` 或连续 32 笔被否决）再进下一层，不设预算比例上限。粗层的保留条件多了「消掉覆盖区域 ≥50% 误差」（`coarseKeep*`，铺底色规则）
+- 只输出 `circle`（椭圆），与 WASM 同格式：像素坐标、`angle` 为图像坐标下 rx 轴方向（度）、`packed_color = a<<24|r<<16|g<<8|b`；`local_fit.resultsToElements` 取负得到编辑器逆时针角。**不要**改 `web/stroke_engine.js` 的角度约定——编辑器侧逆时针为正的约定见 commit `da2cd9e`
+- **方向场是倍角表示**：`(orientX, orientY) = c·(cos2θ, sin2θ)`，取行笔方向时必须先用半角公式还原 `(cosθ, sinθ)` 再旋转 90°（`orientationAt`）。直接对倍角向量旋转 90° 得到的是 `2θ+90°`，只在梯度恰好水平/竖直时碰巧对——曾因此让精修一直在补偿错误方向（修掉后 demo 1500 图元 35.0→38.3 dB，现为 39.1）
+- 工作分辨率上限 1024（WASM 是 2048）：引擎耗时 ∝ 像素数 × 层数
+- 结果 `config.engine = "stroke-js"`、`config.algorithm = "stroke"`、`stats.psnr`。结果页「重新处理」对笔触式任务只显示提示不出按钮，`POST /retry` 返回 403——云端无法重跑，不能悄悄换成经典算法
+- 同 400 图元、单实例（M2）：demo 310×244 经典 33.0 dB/357 s，笔触式 32.1 dB/0.36 s；img1 848×705 经典 25.0 dB/752 s，笔触式 22.5 dB/1.8 s；1500 图元笔触式 demo 39.1 dB/0.58 s、img1 26.5 dB/2.8 s（时间含 500 枚后的精修）。速度高约三个数量级，同预算保真度低 0–3 dB；低预算下线条类图像会有「铺底色」的雾（粗层均值色），预算充足时细层会抠干净。以上为浏览器实测值（结果页 `stats.psnr`），AA 光栅化会比引擎内部低约 1–1.5 dB
+- **PNG 模式的三个专用处理**（都是踩过的坑，改动前先读）：
+  1. 输入用**直通** RGBA（`prepareStrokeTarget` 只做拷贝），不要走 `prepareTarget`——后者为 Go primitive 把 RGB 预合成到白底、并按 floor+gamma 压缩 alpha，笔触引擎内部自己按 alpha 预乘，喂它等于合成两遍 + 先把半透明当更透明（demo 实测 29.8 → 25.7 dB）
+  2. alpha 不能取目标均值：透明画布只能加不透明度，取均值会让密集处层层叠加越过目标（demo 字形 143 → 176）。要按 `a = (t_a − c_a)/(255 − c_a)` 的加权均值解「还差多少」，颜色再用预乘最小二乘解 `(t − c·(1−a))/a`
+  3. 涂到完全透明区域的代价单独计费（`spillShare`，默认 0 = 不许外溢）：外溢的 alpha 永远擦不掉；允许 15% 外溢时环形图案的孔洞会被整个糊住（白底 PSNR 27.7 → 21.0 dB）
+  - 透明任务的 `stats.psnr` 用 `psnrOnWhite`（合成到白底比 RGB），否则 4 通道预乘口径会显示 14 dB 这种吓人的数字
+
+- 调参入口：`StrokeEngine.DEFAULTS`（`create({ params })` 可覆盖）；开发用基准脚本在 `/tmp/stroke_bench`（不入库），`NOWASM=1 node bench.mjs <name> <n> [seed] [paramsJSON]`
+- **定位与局限（别对外说成别的算法）**：它是一个贪心算法——用图像梯度估局部纹理朝向、让长椭圆顺纹理落笔、由粗到细逐层试画、只保留最能降低局部颜色误差的笔。它**不是**《形衍九章》的实现，也不是高斯泼溅。它能保住不少油画纹理，但判据只有「这里颜色够不够像」，不会想到「一张有缺口的毛笔圈就能交代半个旋涡」这类一笔带出结构的画法；要往那个方向走需要新的笔触形状与判据，不是调参能解决的。与「从粗到细试画三遍」的常见描述的差别：这里是 7–8 层（`layerRatio` 1.7）而不是三遍
 
 - 「输出尺寸」为二选一：按比例缩放（image\_scale）或指定分辨率（target\_width/height，此时缩放按 1.0）；指定分辨率模式上传图片后自动填充当前图片分辨率
 
