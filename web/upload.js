@@ -373,6 +373,7 @@
   /* ================= 本地模式 ================= */
 
   const algorithmToggle = $("algorithmToggle");
+  const algorithmButtons = algorithmToggle?.querySelectorAll(".seg-btn") ?? [];
   const algorithmHint = $("algorithmHint");
 
   function isStrokeAlgorithm() {
@@ -382,9 +383,6 @@
   function setAlgorithm(name) {
     if (!algorithmToggle) return;
     algorithmToggle.dataset.algorithm = name === "stroke" ? "stroke" : "wasm";
-    algorithmToggle.querySelectorAll(".seg-btn").forEach((button) => {
-      button.classList.toggle("active", button.dataset.algorithm === algorithmToggle.dataset.algorithm);
-    });
     try { localStorage.setItem("shaper.algorithm", algorithmToggle.dataset.algorithm); } catch (error) { /* ignore */ }
     // 走完整的 updateEngineUi：算法区、图元复选框、引擎状态（切回经典时要重新预热 WASM 池）一起刷新
     updateEngineUi();
@@ -395,7 +393,14 @@
 
   function updateAlgorithmUi() {
     const stroke = isStrokeAlgorithm();
-    if (algorithmToggle) algorithmToggle.hidden = !isLocalMode();
+    if (algorithmToggle) {
+      algorithmToggle.hidden = !isLocalMode();
+      for (const button of algorithmButtons) {
+        const selected = button.dataset.algorithm === algorithmToggle.dataset.algorithm;
+        button.classList.toggle("active", selected);
+        button.setAttribute("aria-pressed", String(selected));
+      }
+    }
     if (algorithmHint) {
       algorithmHint.hidden = !isLocalMode();
       algorithmHint.textContent = stroke
@@ -637,9 +642,9 @@
       const saved = localStorage.getItem("shaper.algorithm");
       if (saved === "stroke") algorithmToggle.dataset.algorithm = "stroke";
     } catch (error) { /* ignore */ }
-    algorithmToggle.querySelectorAll(".seg-btn").forEach((button) => {
+    for (const button of algorithmButtons) {
       button.addEventListener("click", () => setAlgorithm(button.dataset.algorithm));
-    });
+    }
   }
 
   function attachClassicGia(file) {

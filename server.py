@@ -395,9 +395,9 @@ PAGE_UPLOAD = r"""<!DOCTYPE html>
                   </div>
                 </div>
                 <p class="hint" id="engineHint">{% if local_only %}仅本地模式（LOCAL_ONLY）：云端拟合已禁用。{% else %}云端模式：由服务器完成拟合计算。{% endif %}</p>
-                <div class="seg-toggle" id="algorithmToggle" data-algorithm="wasm" hidden aria-label="本地拟合算法">
-                  <button type="button" class="seg-btn active" data-algorithm="wasm" title="随机撒点 + 爬山搜索（WASM）">经典</button>
-                  <button type="button" class="seg-btn" data-algorithm="stroke" title="按局部轮廓与剩余误差放置椭圆（纯 JavaScript）">笔触式</button>
+                <div class="seg-toggle" id="algorithmToggle" data-algorithm="wasm" hidden role="group" aria-label="本地拟合算法">
+                  <button type="button" class="seg-btn active" data-algorithm="wasm" aria-pressed="true" title="随机撒点 + 爬山搜索（WASM）">经典</button>
+                  <button type="button" class="seg-btn" data-algorithm="stroke" aria-pressed="false" title="按局部轮廓与剩余误差放置椭圆（纯 JavaScript）">笔触式</button>
                 </div>
                 <p class="hint" id="algorithmHint" hidden></p>
                 <div class="engine-status" id="engineStatus" hidden>
