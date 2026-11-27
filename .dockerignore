@@ -31,5 +31,6 @@ win/shaper.spec
 win/build_windows.bat
 
 # Build artifacts (will be rebuilt in Docker)
+build/
 dist/
 *.spec

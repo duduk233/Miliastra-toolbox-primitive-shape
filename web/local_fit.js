@@ -333,12 +333,7 @@
     return { rgba, alpha };
   }
 
-  /* 笔触引擎的输入：**直通** RGBA，既不做 alpha 压缩，也不预合成白底。
-   * prepareTarget 是给 Go primitive 调的：它把 RGB 预先合成到白底、并按 floor+gamma 压缩 alpha
-   * （让不透明度更接近 0/1，便于用少量图元拟合）。笔触引擎这两件都不需要——它内部按 alpha 预乘
-   * 再合成，alpha 本身就是逐枚椭圆求均值拟合出来的。喂压缩过的 alpha 等于先把半透明当更透明，
-   * 导出后整体发白（demo 实测 28.95 → 26.55 dB）；喂预合成过的 RGB 又等于合成两遍（再低 0.2 dB）。
-   * 不透明模式两者本来就等价（alpha 恒为 255）。 */
+  /* 笔触 Worker 接收直通 RGBA，自行按目标透明度构造黑白底的拟合误差。 */
   function prepareStrokeTarget(imageData) {
     return new Uint8ClampedArray(imageData.data);
   }
@@ -364,7 +359,7 @@
 
   /* ------- 笔触式引擎（纯 JS，单 Worker，无需加载 WASM） ------- */
 
-  const STROKE_WORKER_MAX_SIDE = 1024; // 引擎耗时 ∝ 像素数 × 层数，超过 1024 边长会明显变慢
+  const STROKE_WORKER_MAX_SIDE = 1024;
 
   function runStrokeEngine(config, rgba, onProgress) {
     return new Promise((resolve, reject) => {
@@ -592,7 +587,6 @@
     const work = computeWorkSize(fullW, fullH, detailScale, useStroke ? STROKE_WORKER_MAX_SIDE : 2048);
     const workCanvas = drawToCanvas(image, work.width, work.height, null);
     const workImageData = workCanvas.getContext("2d").getImageData(0, 0, work.width, work.height);
-    const { rgba, alpha } = prepareTarget(workImageData, transparentOutput);
 
     if (onProgress) onProgress(0, Number(config.num_primitives) || 400);
 
@@ -606,7 +600,7 @@
       allowed_shapes: useStroke ? ["circle"] : (config.allowed_shapes || ["circle"]),
       transparent: transparentOutput,
       mask_threshold: Math.max(1, Math.min(254, Number(config.mask_threshold) || 127)),
-      seed: Number(config.stroke_seed) || 1,
+      seed: Number(config.stroke_seed ?? 1),
     };
 
     let fit;
@@ -617,6 +611,7 @@
       if (fit.error) throw new Error(fit.error);
       strokeMask = data.mask;
     } else {
+      const { rgba, alpha } = prepareTarget(workImageData, transparentOutput);
       const readySlots = pool.filter((slot) => slot.ready);
       const resultJson = readySlots.length > 1
         ? await runDistributed(readySlots, wasmConfig, rgba, alpha, onProgress)

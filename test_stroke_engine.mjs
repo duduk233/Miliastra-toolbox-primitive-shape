@@ -50,7 +50,7 @@ const disc = makeImage(W, H, (x, y) => {
 });
 
 function runAll(data, num, options = {}) {
-  const s = SE.create({ width: W, height: H, data, numPrimitives: num, seed: options.seed || 1, transparent: Boolean(options.transparent), params: options.params });
+  const s = SE.create({ width: W, height: H, data, numPrimitives: num, seed: options.seed ?? 1, transparent: Boolean(options.transparent), params: options.params });
   const progress = [];
   let res;
   while (!(res = SE.step(s, options.chunk || 7)).finished) {
@@ -66,9 +66,8 @@ await test("确定性：同输入两次结果逐字节相同（分块大小也�
   const a = runAll(disc, 60).out.shapes;
   const b = runAll(disc, 60).out.shapes;
   assert.equal(JSON.stringify(a), JSON.stringify(b));
-  // 随机源只在方向不可信的平坦区才会用到；这张图到处方向明确，所以 seed 不影响结果、分块大小也不影响
-  const c = runAll(disc, 60, { seed: 7, chunk: 1 }).out.shapes;
-  assert.equal(JSON.stringify(a), JSON.stringify(c));
+  assert.deepEqual(runAll(disc, 60, { seed: 1, chunk: 1 }).out.shapes, a);
+  assert.notDeepEqual(runAll(disc, 60, { seed: 0 }).out.shapes, a);
 });
 
 await test("预算守恒：恰好用满预算、分块推进不超发、进度单调", () => {
@@ -154,10 +153,15 @@ await test("行笔方向：横条上的椭圆 rx 轴接近水平，竖条上的�
   for (const horizontal of [true, false]) {
     const { s } = runAll(bar(horizontal), 60);
     const dark = s.shapes.filter((st) => st.color[0] < 100);
-    assert.ok(dark.length >= 10, `深色椭圆太少（${dark.length}）`);
-    const degs = dark.map((st) => ((st.angle * 180) / Math.PI) % 180);
-    const ok = degs.filter((d) => near(d, horizontal ? 0 : 90)).length;
-    assert.ok(ok >= dark.length * 0.6, `${horizontal ? "横" : "竖"}条上方向正确的椭圆只有 ${ok}/${dark.length}`);
+    const elongated = dark.filter((st) => st.rx >= 2 * st.ry);
+    const area = (st) => st.rx * st.ry;
+    const total = elongated.reduce((sum, st) => sum + area(st), 0);
+    const aligned = elongated.reduce((sum, st) => {
+      const deg = (((st.angle * 180) / Math.PI) % 180 + 180) % 180;
+      return sum + (near(deg, horizontal ? 0 : 90) ? area(st) : 0);
+    }, 0);
+    assert.ok(total > 0 && aligned >= 0.8 * total, `长笔方向错误，面积占比 ${aligned}/${total}`);
+    assert.ok(SE.psnr(s) > 35, "横竖笔均应覆盖整条线");
   }
 });
 
@@ -169,6 +173,57 @@ await test("拟合质量：黑圆盘图 80 枚可达 20 dB 以上，150 枚更�
   const rgba = SE.canvasToRgba(b.s);
   assert.equal(rgba.length, W * H * 4);
   for (let i = 3; i < rgba.length; i += 4) assert.equal(rgba[i], 255, "不透明模式输出 alpha 应为 255");
+});
+
+await test("抗锯齿以像素中心取样，窄长画布上的旋转椭圆可覆盖全部扫描行", () => {
+  const s = SE.create({ width: 3, height: 120, data: makeImage(3, 120, () => [20, 20, 20]), numPrimitives: 1 });
+  const raster = SE._internals.rasterizeStamp;
+  assert.equal(raster(s, { cx: 2.5, cy: 119.5, rx: 0.5, ry: 0.5, angle: 0 }), 1);
+  assert.deepEqual(Array.from(s.spans.slice(0, 3)), [119, 2, 2]);
+  assert.ok(Math.abs(s.coverage[359] - Math.PI / 4) < 0.06);
+  assert.equal(raster(s, { cx: 1.5, cy: 60, rx: 50, ry: 1, angle: Math.PI / 2 }), 100);
+});
+
+await test("PNG 已经画满 alpha 的区域仍可修正颜色", () => {
+  const s = SE.create({ width: W, height: H, data: makeImage(W, H, () => [230, 80, 30]), transparent: true, numPrimitives: 1 });
+  // 模拟一笔已将背景画成不透明黑色，检查下一笔能在原位置改色。
+  for (let p = 0; p < s.N; p++) {
+    const i = p * 4;
+    s.canvas.set([0, 0, 0, 255], i);
+    s.diff.set([230, 80, 30, 0], i);
+  }
+  const stamp = { cx: 32, cy: 32, rx: 60, ry: 60, angle: 0 };
+  assert.ok(SE._internals.applyStamp(s, stamp, true) > 0);
+  const i = (32 * W + 32) * 4;
+  assert.deepEqual(Array.from(s.canvas.subarray(i, i + 4)), [230, 80, 30, 255]);
+});
+
+await test("半透明阴影与实心字共存时，黑白底均还原，叠印受逐像素 alpha 上限约束", () => {
+  const pixels = makeImage(W, H, (x, y) => {
+    if (x < 5 || x > 58 || y < 8 || y > 55) return [0, 0, 0, 0];
+    if ((x > 13 && x < 19 || x > 44 && x < 50) && y > 15 && y < 49) return [246, 250, 255, 255];
+    return [80, 145, 190, 30 + Math.round(30 * (x - 5) / 53)];
+  });
+  const { s } = runAll(pixels, 160, { transparent: true });
+  const rgba = SE.canvasToRgba(s);
+  for (let i = 3; i < rgba.length; i += 4) {
+    if (pixels[i] === 0) assert.ok(rgba[i] <= 1);
+    else assert.ok(rgba[i] <= pixels[i] + SE.DEFAULTS.alphaSlack);
+  }
+  for (const matte of [0, 255]) {
+    let error = 0;
+    for (let p = 0; p < W * H; p++) {
+      const i = 4 * p;
+      for (let c = 0; c < 3; c++) {
+        const d = (pixels[i + c] - matte) * pixels[i + 3] / 255 -
+          (rgba[i + c] - matte) * rgba[i + 3] / 255;
+        error += d * d;
+      }
+    }
+    const measured = 10 * Math.log10(255 ** 2 * 3 * W * H / error);
+    assert.ok(measured > 30, `底色 ${matte} 的 PSNR 为 ${measured}`);
+    assert.ok(Math.abs(measured - SE.psnrOnBackground(s, matte)) < 0.25);
+  }
 });
 
 await test("PNG 模式：在预乘空间拟合，透明区域保持透明、半透明圆盘的不透明度被还原", () => {
@@ -196,9 +251,8 @@ await test("PNG 模式：在预乘空间拟合，透明区域保持透明、半�
   assert.ok(centerAlpha / n > 90, `圆盘中心平均 alpha ${(centerAlpha / n).toFixed(0)}（应接近 128）`);
   assert.ok(Math.abs(centerR / n - 200) < 45, `圆盘中心平均 R ${(centerR / n).toFixed(0)}（应接近 200）`);
   assert.equal(cornerAlpha, 0, "透明角落不应被涂上任何东西");
-  // 白底口径：不透明任务两者相同；透明任务按合成到白底后的 RGB 计算，数字应明显高于 4 通道口径
   const white = SE.psnrOnWhite(s);
-  assert.ok(white > 25, `透明任务白底 PSNR ${white.toFixed(1)}（应明显高于引擎 4 通道口径 ${SE.psnr(s).toFixed(1)}）`);
+  assert.ok(white > 25, `透明任务白底 PSNR ${white.toFixed(1)}`);
 });
 
 await test("finish 缩放：按原图分辨率放大坐标与半轴，bbox 不越界", () => {
@@ -230,7 +284,6 @@ await test("参数覆盖：params 能关闭精修（结果不同且 PSNR 更低�
 
 await test("Worker 协议冒烟：fit → progress* → done{json, mask}，错误时回 error", async () => {
   const messages = [];
-  const listeners = {};
   globalThis.self = globalThis;
   globalThis.importScripts = (p) => {
     assert.equal(p, "/web/stroke_engine.js");
@@ -247,18 +300,27 @@ await test("Worker 协议冒烟：fit → progress* → done{json, mask}，错�
       rgba: disc.slice(),
     },
   });
-  delete globalThis.self;
-  delete globalThis.importScripts;
-  delete globalThis.postMessage;
-  void listeners;
   const done = messages[messages.length - 1];
   assert.equal(done.type, "done");
   assert.ok(messages.filter((m) => m.type === "progress").length >= 1);
   const parsed = JSON.parse(done.json);
   assert.equal(parsed.shapes.length, 20);
   assert.ok(parsed.stats.psnr > 0);
+  assert.equal(parsed.stats.psnr_black, undefined);
   assert.ok(done.mask instanceof Uint8Array && done.mask.length === W * H);
   assert.ok(parsed.layers.length >= 1 && parsed.layers.every((l) => typeof l.kept === "number"));
+  self.onmessage({ data: {
+    type: "fit",
+    config: { work_w: W, work_h: H, num_primitives: 20, transparent: true, seed: 0 },
+    rgba: makeImage(W, H, (x, y) => [100, 145, 190, (x + 3 * y) % 256]),
+  } });
+  const transparent = JSON.parse(messages.at(-1).json);
+  assert.ok(Number.isFinite(transparent.stats.psnr) && Number.isFinite(transparent.stats.psnr_black));
+  self.onmessage({ data: { type: "fit", config: { work_w: W, work_h: H } } });
+  assert.equal(messages.at(-1).type, "error");
+  delete globalThis.self;
+  delete globalThis.importScripts;
+  delete globalThis.postMessage;
 });
 
 console.log(`\n${passed} 项通过${process.exitCode ? "，存在失败" : ""}`);

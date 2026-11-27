@@ -28,7 +28,7 @@ self.onmessage = (event) => {
       transparent: Boolean(config.transparent),
       numPrimitives: Math.max(1, Number(config.num_primitives) | 0),
       maskThreshold: config.mask_threshold,
-      seed: config.seed || 1,
+      seed: config.seed,
       params: config.params,
     });
     const total = session.total;
@@ -42,15 +42,17 @@ self.onmessage = (event) => {
     const out = engine.finish(session, config.full_w, config.full_h);
     const mask = out.mask;
     delete out.mask;
+    const score = (background) => {
+      const db = engine.psnrOnBackground(session, background);
+      return Number.isFinite(db) ? Math.round(db * 100) / 100 : null;
+    };
     out.stats = {
-      // 白底口径：透明任务在页面上就是叠在白底看的；引擎的 4 通道预乘口径会把数字压得很低
-      psnr: Number.isFinite(engine.psnrOnWhite(session))
-        ? Math.round(engine.psnrOnWhite(session) * 100) / 100
-        : null,
+      psnr: score(255),
       elapsed_ms: Date.now() - startedAt,
       work_w: session.W,
       work_h: session.H,
     };
+    if (session.transparent) out.stats.psnr_black = score(0);
     self.postMessage({ type: "done", json: JSON.stringify(out), mask: mask }, [mask.buffer]);
   } catch (error) {
     self.postMessage({ type: "error", message: (error && error.message) || String(error) });

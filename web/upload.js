@@ -399,8 +399,8 @@
     if (algorithmHint) {
       algorithmHint.hidden = !isLocalMode();
       algorithmHint.textContent = stroke
-        ? "笔触式：由粗到细沿轮廓行笔，带手绘质感，速度快百倍以上；同等图元数下保真度略低于经典算法，只使用椭圆。"
-        : "经典：随机撒点 + 爬山搜索（WASM，多核并行），保真度最高，图元多时耗时较长。";
+        ? "笔触式用椭圆沿局部轮廓拟合，按剩余误差分配图元，适合快速预览。"
+        : "经典算法用多核 WASM 搜索图元，支持椭圆、矩形和三角形，图元较多时耗时较长。";
     }
     let shapesChanged = false;
     ["shapeRect", "shapeTriangle"].forEach((id) => {
@@ -425,7 +425,7 @@
     const shapeHint = $("shapeHint");
     if (shapeHint) {
       shapeHint.textContent = stroke
-        ? "笔触式算法只使用椭圆（沿笔触方向排列的细长椭圆），矩形与三角形不可用。"
+        ? "笔触式使用椭圆，自动选择笔宽、长轴方向和颜色。"
         : "默认只启用圆形；需要时再叠加矩形或三角形。";
     }
     if (engineBadge) {
@@ -577,11 +577,9 @@
     try {
       setLocalProgress("本地引擎准备中…", 0);
       const stroke = config.algorithm === "stroke";
-      const { result, sourceBlob, maskBase64 } = await window.LocalFit.fitOne(file, config, (done, total, layer) => {
+      const { result, sourceBlob, maskBase64 } = await window.LocalFit.fitOne(file, config, (done, total) => {
         if (stroke) {
-          // 笔触式：进度按图元数计，同时标出当前笔宽层级（由粗到细）
-          const layerText = Number.isFinite(layer) ? ` · 第 ${Number(layer) + 1} 层` : "";
-          setLocalProgress(`正在绘制笔触（${done}/${total} 图元${layerText}）`, (done / total) * 100);
+          setLocalProgress(`正在绘制笔触（${done}/${total} 图元）`, (done / total) * 100);
         } else {
           setLocalProgress(`正在拟合（${done}/${total} 图元）`, (done / total) * 100);
         }

@@ -686,6 +686,14 @@
     if ($("statRect")) $("statRect").textContent = String(rectCount);
     if ($("statTriangle")) $("statTriangle").textContent = String(triangleCount);
     if ($("statImgSize")) $("statImgSize").textContent = `${imageWidth}×${imageHeight}`;
+    for (const [id, key] of [["statPsnrWhite", "psnr"], ["statPsnrBlack", "psnr_black"]]) {
+      const cell = $(id);
+      const value = data.stats?.[key];
+      if (cell && Number.isFinite(value)) {
+        cell.textContent = `${value.toFixed(2)} dB`;
+        cell.parentElement.hidden = false;
+      }
+    }
     if ($("elemCountDisplay")) $("elemCountDisplay").textContent = `图元: ${elements.length}`;
 
     const fillRetry = $("retrySectionFill");
