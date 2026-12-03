@@ -119,7 +119,8 @@
     }
     if (data.image_url) {
       const image = await loadUrlImage(data.image_url);
-      return image ? { image: image, url: data.image_url, blob: null } : null;
+      if (image) return { image: image, url: data.image_url, blob: null };
+      // 服务端补传图请求失败时，继续尝试本地 IndexedDB，避免底图无谓丢失。
     }
     if (isLocalTask && window.LocalFit) {
       try {
@@ -268,6 +269,25 @@
     if (normalized === "rectangle") return "矩形";
     if (normalized === "triangle") return "三角形";
     return normalized || "未知";
+  }
+
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[ch]));
+  }
+
+  /* JSON 导出给 editor-webui 的场景：x/y 是包围盒中心。
+     拟合模型里的三角形 center 是质心，需要按旋转把质心偏移 h/6 换算成包围盒中心。 */
+  function editorElementCenter(element, type, box) {
+    const center = imagePointToElementCenter(element);
+    if (type === "triangle") {
+      const theta = elementSceneRotationDeg(element) * Math.PI / 180;
+      const offset = box.height / 6;
+      center.x -= Math.sin(theta) * offset;
+      center.y -= Math.cos(theta) * offset;
+    }
+    return center;
   }
 
   function imagePointToElementCenter(element) {
@@ -496,7 +516,9 @@
     anchor.href = URL.createObjectURL(blob);
     anchor.download = name;
     anchor.click();
-    URL.revokeObjectURL(anchor.href);
+    // 立即 revoke 在部分浏览器会取消尚未开始的下载，延迟释放更稳。
+    const url = anchor.href;
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function blobToDataUrl(blob) {
@@ -551,9 +573,9 @@
     const exportBaseName = currentExportBaseName();
 
     const elements = renderOrderedElements().map((element, index) => {
-      const center = imagePointToElementCenter(element);
       const type = normalizeType(element.type);
       const box = elementBoxPx(element, type);
+      const center = editorElementCenter(element, type, box);
       return {
         // 编辑器要求 id 是唯一字符串：拟合结果的 id 是数字，且客户端补的背景图元没有 id，
         // 直接沿用在背景 + 首个图元处会撞号，因此按导出顺序取位置下标。
@@ -636,25 +658,24 @@
     lines.push(`}`);
 
     elements.forEach((element, index) => {
-      const center = imagePointToElementCenter(element);
       const type = normalizeType(element.type);
+      const box = elementBoxPx(element, type);
+      // CSS 场景同样用「包围盒中心」：webui 的 CSS 解析器把 left/top 直接当作
+      // 图元中心，三角形不能用质心作为 left/top，否则导入后会偏移 h/6。
+      const center = editorElementCenter(element, type, box);
       const angle = elementRotationDeg(element);
       const alpha = elementAlphaValue(element);
       const color = cssSolidColor(element.color);
-      const box = elementBoxPx(element, type);
       const width = box.width;
       const height = box.height;
 
-      let extraStyle = "", transformOrigin = "50% 50%";
+      let extraStyle = "";
 
       if (type === "ellipse") {
         extraStyle = "  border-radius: 50%;";
       } else if (type === "triangle") {
         extraStyle = "  clip-path: polygon(50% 0%, 0% 100%, 100% 100%);";
-        transformOrigin = "50% 66.6667%";
       }
-
-      const txPercent = type === "triangle" ? "-50%, -66.6667%" : "-50%, -50%";
 
       lines.push(`.shaper-element.shaper-e${index} {`);
       lines.push(`  left: ${center.x.toFixed(2)}px;`);
@@ -663,8 +684,8 @@
       lines.push(`  height: ${height.toFixed(2)}px;`);
       lines.push(`  background-color: ${color};`);
       lines.push(`  opacity: ${alpha.toFixed(4)};`);
-      lines.push(`  transform: translate(${txPercent}) rotate(${angle.toFixed(2)}deg);`);
-      lines.push(`  transform-origin: ${transformOrigin};`);
+      lines.push(`  transform: translate(-50%, -50%) rotate(${angle.toFixed(2)}deg);`);
+      lines.push(`  transform-origin: 50% 50%;`);
       lines.push(`  z-index: ${index};`);
       if (extraStyle) lines.push(extraStyle);
       lines.push(`}`);
@@ -777,7 +798,7 @@
       const rotation = element.rotation ? Number(element.rotation.z || 0) : 0;
       tooltip.hidden = false;
       tooltip.innerHTML = [
-        `<b>#${displayElementIndex(hoveredIndex)}</b> ${shapeName(element.type)}`,
+        `<b>#${displayElementIndex(hoveredIndex)}</b> ${escapeHtml(shapeName(element.type))}`,
         `中心: (${element.center.x.toFixed(2)}, ${element.center.y.toFixed(2)})`,
         `相对原点: (${relative.x.toFixed(2)}, ${relative.y.toFixed(2)})`,
         normalizeType(element.type) === "ellipse"

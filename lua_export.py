@@ -11,6 +11,7 @@
     - 模型里的 center.y 是「画布顶部原点、Y 向上」（即 -screen_y），
       写记录时必须换算成左下原点：cy = IMG_HEIGHT + center.y * pixel_per_unit；
     - 单位为原图像素；运行时再乘以 BASE_SCALE / 自适应缩放；
+    - 三角形记录中心是包围盒中心（拟合模型里是质心，导出时按旋转偏移 h/6）；
     - 旋转角直接沿用元素 rotation.z（工具链已换算为 Y 轴向上约定，
       在 Unity 风格 UI 中绕 Z 正值即逆时针，无需再次取负）；
       rotation.x / rotation.y 非零时原样追加到记录末尾。
@@ -69,6 +70,8 @@ local ROTATION_BIAS = 0 -- 全局附加旋转角(度)，一般保持 0
 local IMG_WIDTH = {img_w} -- 原图宽度(像素)
 local IMG_HEIGHT = {img_h} -- 原图高度(像素)
 local BACKGROUND_COUNT = {background_count} -- 开头的背景图元数量
+-- 三角形记录使用包围盒中心，控件轴心为 (0.5, 0.5)
+local TRIANGLE_PIVOT_Y = 0.5
 
 -- 调色板: RGB 0-255
 local PALETTE = {{
@@ -80,7 +83,7 @@ local PALETTE = {{
 --   cx,cy: 图元中心，原图像素坐标，左下角原点、Y 向上
 --          （不是模型 center.y；模型 center.y=-screen_y，导出时已换算）
 --   w,h:   矩形/三角形为宽高；椭圆为直径(2*rx, 2*ry)
---   rotZ:  旋转角(度)，绕各自身心；三角形轴心在其质心(0.5, 1/3)
+--   rotZ:  旋转角(度)，绕各自身心；三角形轴心在包围盒中心(0.5, 0.5)
 --   colorIndex: PALETTE 下标;  alpha: 0-255
 --   rotX,rotY: 可选，绕 X/Y 轴旋转角(度)，缺省为 0
 local ELEMENTS = {{
@@ -126,15 +129,10 @@ local function DrawElement(parent, item, scale)
         return
     end
 
-    -- 三角形质心在底边上方 1/3 高度处，其余形状为中心
-    local pivotY = 0.5
-    if item[1] == {kind_triangle} then
-        pivotY = 1 / 3
-    end
-
+    -- 所有图元（含三角形）都以包围盒中心为轴心
     image:SetAnchorMin(0.5, 0.5)
     image:SetAnchorMax(0.5, 0.5)
-    image:SetPivot(0.5, pivotY)
+    image:SetPivot(0.5, 0.5)
     image:SetImage(Enum.ImageSource.StaticReference, IMAGE_ID_BY_KIND[item[1]])
     pcall(function() image.imageType = Enum.ImageType.Stretch end)
 
@@ -264,10 +262,20 @@ def _rotation_xyz(element):
     return tuple(result)
 
 
+def _triangle_box_center(element, cx, cy, height):
+    """把三角形质心坐标换算成包围盒中心（模型坐标，Y 向上）。"""
+    if height <= 0:
+        return cx, cy
+    angle = math.radians(_rotation_xyz(element)[2])
+    offset = height / 6.0
+    return cx - math.sin(angle) * offset, cy + math.cos(angle) * offset
+
+
 def _element_geometry(element, kind):
     """返回 (cx, cy, w, h)，单位为原图像素。
 
     cy 沿用拟合模型的「画布顶部原点、Y 向上」约定（center.y = -screen_y）；
+    三角形返回的是质心，导出到编辑器/GIA/Lua 前需调用 _triangle_box_center。
     需要左下原点时由调用方加上 IMG_HEIGHT。client_ui_export 也复用本函数，
     它需要保留这个模型约定。
     """
@@ -358,6 +366,9 @@ def build_lua_export_text(result_data, image_name=""):
         cy *= pixel_per_unit
         w *= pixel_per_unit
         h *= pixel_per_unit
+        if kind == KIND_TRIANGLE:
+            # 拟合模型的三角形中心是质心；qxqy/webui/编辑器统一使用包围盒中心。
+            cx, cy = _triangle_box_center(element, cx, cy, h)
         # 模型 center.y 是顶部原点 Y 向上（-screen_y），记录需要左下原点 Y 向上。
         cy = img_h + cy
 

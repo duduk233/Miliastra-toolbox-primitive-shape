@@ -10,6 +10,7 @@ from unittest import mock
 
 import client_ui_export
 import gia_lua as wire  # 独立读取器；不使用导出器的编码辅助函数。
+import lua_export
 import server
 
 
@@ -161,9 +162,10 @@ class ClientUIExportTests(unittest.TestCase):
         self.assertEqual(wire._vector(ellipse, 505), [12, 20])
         self.assertEqual(wire._vector(ellipse, 508, (1, 2, 3), (0, 0, 0)), [5, 90, 30])
         triangle = layouts(units[3])[1][0][1]
-        self.assertEqual(wire._vector(triangle, 504), [-20, -20])
         self.assertEqual(wire._vector(triangle, 505), [24, 36])
-        self.assertAlmostEqual(wire._vector(triangle, 506)[1], 1 / 3)
+        self.assertAlmostEqual(wire._vector(triangle, 504)[0], -24.2426, places=4)
+        self.assertAlmostEqual(wire._vector(triangle, 504)[1], -15.7574, places=4)
+        self.assertEqual(wire._vector(triangle, 506), [.5, .5])
         self.assertEqual(wire._vector(triangle, 508, (1, 2, 3), (0, 0, 0)), [0, 0, 45])
 
     def test_rectangular_mask_is_transparent_parent_with_rebased_children(self):
@@ -183,8 +185,13 @@ class ClientUIExportTests(unittest.TestCase):
             self.assertEqual(wire._get(content(image), 504), guid(mask))
             rect = layouts(image)[1][0][1]
             x, y = wire._vector(rect, 504)
-            src = sample_result()["elements"][index]["center"]
-            self.assertEqual((x + 100, y - 55), (src["x"] * 2 - 10, src["y"] * 2 + 15))
+            element = sample_result()["elements"][index]
+            src = element["center"]
+            cx, cy = src["x"], src["y"]
+            if element["type"] == "triangle":
+                cx, cy = lua_export._triangle_box_center(element, cx, cy, element["size"]["height"])
+            self.assertAlmostEqual(x + 100, cx * 2 - 10, places=4)
+            self.assertAlmostEqual(y - 55, cy * 2 + 15, places=4)
 
     def test_custom_origin_without_mask_and_custom_asset(self):
         result = sample_result()
@@ -265,6 +272,56 @@ class ClientUIIntegrationTests(unittest.TestCase):
             finally:
                 server.tasks.pop(tid, None)
             self.assertEqual(client.get("/download_container_node_gia/nonexistent").status_code, 404)
+
+    def test_register_result_accepts_empty_element_list(self):
+        result = {
+            "mode": "fill", "elements_count": 0, "elapsed_seconds": 0,
+            "image_size": {"width": 10, "height": 10},
+            "image_center": {"x": 5, "y": 5},
+            "config": {"pixel_per_unit": 1}, "elements": [],
+        }
+        with server.app.test_client() as client:
+            response = client.post("/register_result", json={"image_name": "blank.png", "result": result})
+            self.assertEqual(response.status_code, 200)
+            tid = response.get_json()["task_id"]
+            try:
+                self.assertEqual(client.get(f"/result/{tid}").status_code, 200)
+                self.assertEqual(client.get(f"/download_container_node_gia/{tid}").status_code, 200)
+            finally:
+                server.tasks.pop(tid, None)
+
+    def test_attachment_filename_has_no_header_controls(self):
+        value = server._attachment_filename('x\r\nX-Evil: 1;".gia')
+        self.assertNotIn("\r", value)
+        self.assertNotIn("\n", value)
+        filename_part = value.split("filename=", 1)[1].split(";", 1)[0]
+        self.assertNotIn('"', filename_part)
+        self.assertNotIn(";", filename_part)
+
+    def test_result_and_status_escape_script_breakout(self):
+        result = sample_result()
+        result["elements"][1]["type"] = "</script><script>alert(1)</script>"
+        config = {"source_filename": "</script><img src=x onerror=alert(1)>"}
+        server.tasks["xss-result"] = {
+            "status": "done", "ts": server.time.time(), "image_bytes": b"",
+            "image_name": "</script><script>alert(2)</script>.png",
+            "config": config, "result": result,
+        }
+        server.tasks["xss-status"] = {
+            "status": "error", "ts": server.time.time(),
+            "error": "<img src=x onerror=alert(3)>",
+        }
+        try:
+            with server.app.test_client() as client:
+                body = client.get("/result/xss-result").get_data(as_text=True)
+                self.assertNotIn("</script><script>alert(1)</script>", body)
+                self.assertNotIn("</script><script>alert(2)</script>", body)
+                self.assertNotIn("<img src=x onerror", body)
+                status = client.get("/status/xss-status").get_data(as_text=True)
+                self.assertNotIn("<img src=x onerror", status)
+        finally:
+            server.tasks.pop("xss-result", None)
+            server.tasks.pop("xss-status", None)
 
     def test_cli_exports_container_without_material_group_builder(self):
         with tempfile.TemporaryDirectory(dir=os.environ.get("OPENCODE_TEST_TMP")) as directory:

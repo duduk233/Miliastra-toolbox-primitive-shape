@@ -120,7 +120,7 @@ Python 在「键存在但值为 `None`」时不会采用默认值，会直接 `i
 
 ### 3.3 GIA 构建器
 
-**客户端「容器节点」模板是独立链路**：`client_ui_export.build_container_node_gia()` 生成 `Root.graph.which=70` 的容器节点模板（preset=25、中心锚点、导出图宽高），图片后代作为 `which=15` 附件；禁止生成服务端 `which=21` 包装层、preset=24 或根节点引用槽 62/82。协议参考 `qxqy-lua/knowledge/ui` 和 `ugc-tool` 的 `giaExporter.ts` 的 `controlTemplate` 分支。四端 RectTransform 使用 float32，三角形轴心为 `(0.5, 1/3)`。所选原点（像素、Y 向下）对齐容器中心，图元坐标/尺寸用 `pixel_per_unit` 还原为像素。客户端 GIA sibling 是**底→顶**，保持输入顺序，不能套用素材组整体反转。启用矩形裁剪时增加透明遮罩父图片并重算孩子相对位置。根/新建子控件均按创建顺序登记独立 Info.index，不按图片类型共号；根 Info.related 显式空，不引用其他模板的伴生 GUID。新增代码须同步 `build_pyc.py` 与 `win/shaper.spec`。
+**客户端「容器节点」模板是独立链路**：`client_ui_export.build_container_node_gia()` 生成 `Root.graph.which=70` 的容器节点模板（preset=25、中心锚点、导出图宽高），图片后代作为 `which=15` 附件；禁止生成服务端 `which=21` 包装层、preset=24 或根节点引用槽 62/82。协议参考 `qxqy-lua/knowledge/ui` 和 `ugc-tool` 的 `giaExporter.ts` 的 `controlTemplate` 分支。四端 RectTransform 使用 float32，所有形状（含三角形）轴心为 `(0.5, 0.5)`；三角形中心使用包围盒中心（拟合模型为质心，导出时按旋转偏移 `h/6`）。所选原点（像素、Y 向下）对齐容器中心，图元坐标/尺寸用 `pixel_per_unit` 还原为像素。客户端 GIA sibling 是**底→顶**，保持输入顺序，不能套用素材组整体反转。启用矩形裁剪时增加透明遮罩父图片并重算孩子相对位置。根/新建子控件均按创建顺序登记独立 Info.index，不按图片类型共号；根 Info.related 显式空，不引用其他模板的伴生 GUID。新增代码须同步 `build_pyc.py` 与 `win/shaper.spec`。
 
 回归：`python -m unittest discover -v`。可选独立编解码校验：把环境变量 `UGC_GIA_CODEC` 指向 `ugc-tool/vendor/genshin-impact-ugc-file-converter-web/dist/index.js`，再次运行 `python -m unittest test_client_ui_export -v`（需要 Node）；无该变量时只跳过此项，不影响其余纯 Python 测试。本地校验不能代替游戏导入与运行验收。
 

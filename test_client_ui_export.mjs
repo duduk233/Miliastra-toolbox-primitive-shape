@@ -77,13 +77,22 @@ for (const filename of process.argv.slice(3)) {
     const rect = platforms(unit)[0]["502"];
     const expected = source.elements[index];
     const px = masked ? source.mask.center.x * 2 : 10, py = masked ? source.mask.center.y * 2 : -15;
-    assert.equal(rect["504"]["501"] ?? 0, expected.center.x * 2 - px);
-    assert.equal(rect["504"]["502"] ?? 0, expected.center.y * 2 - py);
+    let ex = expected.center.x * 2;
+    let ey = expected.center.y * 2;
+    if (expected.type === "triangle") {
+      const height = expected.size.height * 2;
+      const z = typeof expected.rotation === "object" ? (expected.rotation?.z || 0) : (expected.rotation || 0);
+      const theta = z * Math.PI / 180;
+      ex -= Math.sin(theta) * height / 6;
+      ey += Math.cos(theta) * height / 6;
+    }
+    assert.ok(Math.abs((rect["504"]["501"] ?? 0) - (ex - px)) < 1e-4);
+    assert.ok(Math.abs((rect["504"]["502"] ?? 0) - (ey - py)) < 1e-4);
   }
   const ellipse = platforms(images[1])[0]["502"], triangle = platforms(images[2])[0]["502"];
   assert.deepEqual(ellipse["508"], { "1": 5, "2": 90, "3": 30 });
   assert.equal(triangle["508"]["3"], 45);
-  assert.ok(Math.abs(triangle["506"]["502"] - 1 / 3) < 1e-6);
+  assert.ok(Math.abs(triangle["506"]["502"] - .5) < 1e-6);
   normalizeStrings(document);
   assert.deepEqual(normalizeStrings(decode(encode(document, { type: "gia" }), { type: "gia" })).json, document.json);
   // Codec may canonicalize message field order once; subsequent binary output must be stable.

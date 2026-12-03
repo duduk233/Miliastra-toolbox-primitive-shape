@@ -169,7 +169,7 @@ V2 的核心改进是引入了**软权重**机制：
 | 拟合结果 | `lua_export.py` | `PALETTE` + `ELEMENTS`（8 字段） | 调色板去重后写 `{kind, cx, cy, w, h, rotZ, colorIndex, alpha[, rotX, rotY]}`（X/Y 旋转非零时追加）；矩形 / 圆形 / 三角形对应静态图片 `100001` / `100002` / `100003` |
 | 素材组 GIA | `gia_lua.py` | `ROOT` + `ELEMENTS`（18 字段） | 逐图片资产写 18 字段（图片资产、位置、尺寸、pivot、anchor、scale、rotZ、RGBA），X/Y 旋转非零时追加 `rotX, rotY`，保留素材组布局 |
 
-坐标约定：以原图左下角为原点，X 向右、Y 向上，单位为原图像素，运行时再乘 `BASE_SCALE` 或画布自适应缩放。拟合结果里的 `center.y` 是 `-screen_y`（顶部原点、Y 向上），导出记录时必须换算为 `cy = IMG_HEIGHT + center.y * pixel_per_unit`，运行时再用 `cy - IMG_HEIGHT / 2` 定位到父控件中心；不要直接把 `center.y` 写进记录。三角形轴心取质心 `(0.5, 1/3)`，其余形状取中心。
+坐标约定：以原图左下角为原点，X 向右、Y 向上，单位为原图像素，运行时再乘 `BASE_SCALE` 或画布自适应缩放。拟合结果里的 `center.y` 是 `-screen_y`（顶部原点、Y 向上），导出记录时必须换算为 `cy = IMG_HEIGHT + center.y * pixel_per_unit`，运行时再用 `cy - IMG_HEIGHT / 2` 定位到父控件中心；不要直接把 `center.y` 写进记录。拟合模型里的三角形中心是质心，导出容器/Lua 时按旋转偏移 `h/6` 换成包围盒中心，轴心统一取 `(0.5, 0.5)`。
 
 脚本头部自带使用说明：`IMAGE_PREFAB_ID` 必填为「仅存为模板」图片控件的**控件模板索引 ID**（不是图片资产 ID），脚本挂到专用空客户端容器节点后在 `OnStart` 绘制；每个图元实例化一个控件，控件容量与真机显示需在运行预览和真机确认。
 

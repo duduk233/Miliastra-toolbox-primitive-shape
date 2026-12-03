@@ -1,5 +1,7 @@
 import argparse
 import gzip
+import html
+import io
 import json
 import logging
 import os
@@ -123,8 +125,24 @@ def _export_basename(image_name):
 
 
 def _attachment_filename(filename):
-    safe_ascii = "".join(ch if ch.isascii() and ch not in {'"', "\\"} else "_" for ch in filename) or "download"
-    return f"attachment; filename={safe_ascii}; filename*=UTF-8''{quote(filename)}"
+    # filename= 参数只允许可打印的 ASCII 安全字符，避免 CR/LF、引号、分号等
+    # 进入响应头；完整名称仍由 filename*=UTF-8 携带。
+    safe_ascii = "".join(
+        ch if ch.isascii() and (ch.isalnum() or ch in "._- ") else "_"
+        for ch in str(filename)
+    ).strip() or "download"
+    return f"attachment; filename={safe_ascii}; filename*=UTF-8''{quote(str(filename))}"
+
+
+def _json_for_script(value):
+    # 内嵌到 <script> 的 JSON 必须阻止 </script>、<!-- 等序列提前结束脚本；
+    # 转义成 JSON 的 \uXXXX 后浏览器 / JSON.parse 仍会还原成原字符。
+    return (json.dumps(value, ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("&", "\\u0026")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029"))
 
 
 def _convert_result_to_gia_bytes(result_data, cfg=None, image_name="", origin_x=None, origin_y=None):
@@ -147,11 +165,20 @@ def _convert_result_to_gia_bytes(result_data, cfg=None, image_name="", origin_x=
 
         rotation = element.get("rotation", {}) or {}
         center = element.get("center", {}) or {}
+        center_x = float(center.get("x", 0))
+        center_y = float(center.get("y", 0))
+        if shape_type == "triangle":
+            # 素材组 GIA 的图片轴心默认 (0.5, 0.5)，三角形要从质心换算到包围盒中心。
+            geometry = lua_export._element_geometry(element, lua_export.KIND_TRIANGLE)
+            if geometry is not None:
+                center_x, center_y = lua_export._triangle_box_center(
+                    element, center_x, center_y, geometry[3]
+                )
         exported = {
             "type": shape_type,
             "relative": {
-                "x": float(center.get("x", 0)) - origin_units_x,
-                "y": float(center.get("y", 0)) - origin_units_y,
+                "x": center_x - origin_units_x,
+                "y": center_y - origin_units_y,
             },
             "size": element.get("size", {}),
             "rotation": rotation,
@@ -368,7 +395,7 @@ PAGE_UPLOAD = r"""<!DOCTYPE html>
       </nav>
     </div>
     <div class="topbar-right">
-      <a href="https://github.com/1475505/Miliastra-toolbox-primitive-shape" target="_blank" class="topbar-link">仓库</a>
+      <a href="https://github.com/duduk233/Miliastra-toolbox-primitive-shape" target="_blank" class="topbar-link">仓库</a>
       <a href="https://ugc.070077.xyz/" target="_blank" class="topbar-link">知识问答</a>
       <span class="topbar-status active">就绪</span>
     </div>
@@ -865,7 +892,9 @@ def static_file(filename):
         response.headers["Cache-Control"] = "no-cache, no-store"
     elif filename.endswith(".wasm"):
         response.headers["Content-Type"] = "application/wasm"
-        response.headers["Cache-Control"] = "public, max-age=86400"
+        # 重新构建 WASM 后 URL 不变；no-cache 让浏览器用 Last-Modified/ETag 回源校验，
+        # 未变化时仍是 304，不会把旧引擎缓存一整天。
+        response.headers["Cache-Control"] = "no-cache"
     return response
 
 
@@ -994,11 +1023,15 @@ def retry(tid):
     mode = old_cfg.get("mode", "fill")
     cfg = {"mode": mode}
 
+    try:
+        old_alpha_pct = int(float(old_cfg.get("output_alpha", 1.0)) * 100)
+    except (TypeError, ValueError, OverflowError):
+        old_alpha_pct = 100
     cfg["num_primitives"] = max(40, min(MAX_PRIMITIVES, int(request.form.get("num_primitives", old_cfg.get("num_primitives", 400)))))
     cfg["mask_threshold"] = int(request.form.get("mask_threshold", old_cfg.get("mask_threshold", 127)))
     cfg["detail_scale"] = float(request.form.get("detail_scale", old_cfg.get("detail_scale", 1.0)))
     cfg["image_scale"] = float(request.form.get("image_scale", old_cfg.get("image_scale", 1.0)))
-    cfg["output_alpha"] = float(request.form.get("output_alpha", int(old_cfg.get("output_alpha", 1.0) * 100))) / 100.0
+    cfg["output_alpha"] = float(request.form.get("output_alpha", old_alpha_pct)) / 100.0
     cfg["enable_png_mode"] = old_cfg.get("enable_png_mode", False)
     cfg["allowed_shapes"] = old_cfg.get("allowed_shapes", ["circle"])
     if old_cfg.get("target_width") and old_cfg.get("target_height"):
@@ -1009,6 +1042,12 @@ def retry(tid):
         cfg["primitives"] = old_cfg["primitives"]
     if "origin" in old_cfg:
         cfg["origin"] = old_cfg["origin"]
+    # 保留源图格式，供 _source_is_png 判断透明 PNG 路径；旧任务没有字段时按 PNG
+    # 魔数兜底，避免重跑把透明任务变成不透明/丢失白底。
+    cfg["source_filename"] = old_cfg.get("source_filename", "")
+    cfg["source_ext"] = old_cfg.get("source_ext", "")
+    if not cfg["source_ext"] and old_task.get("image_bytes", b"")[:8] == b"\x89PNG\r\n\x1a\n":
+        cfg["source_ext"] = ".png"
 
     new_id = uuid.uuid4().hex[:8]
     tasks[new_id] = {
@@ -1062,11 +1101,15 @@ def register_result():
     # 按 gzip 魔数识别而非请求头，避免中间层改写头部带来的歧义；旧客户端明文照旧可用。
     if raw[:2] == b"\x1f\x8b":
         try:
-            raw = gzip.decompress(raw)
+            # 限制解压后的长度，避免小体积 gzip 炸弹把进程内存打满。
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as stream:
+                raw = stream.read(app.config["MAX_CONTENT_LENGTH"] + 1)
         except Exception:
             # 截断会抛 EOFError、损坏会抛 OSError/zlib.error，统一按坏请求处理
             logger.warning("task_register_local 请求体解压失败 compressed_bytes=%d", len(raw))
             return {"ok": False, "error": "请求体解压失败"}, 400
+        if len(raw) > app.config["MAX_CONTENT_LENGTH"]:
+            return {"ok": False, "error": "请求体解压后过大"}, 413
     payload = {}
     if raw:
         try:
@@ -1076,10 +1119,13 @@ def register_result():
         if isinstance(parsed, dict):
             payload = parsed
     result_data = payload.get("result")
-    if not isinstance(result_data, dict) or not result_data.get("elements"):
+    # 空图元列表也是合法结果（例如全透明图 PNG 模式），不能按 falsy 拒绝。
+    if not isinstance(result_data, dict) or not isinstance(result_data.get("elements"), list):
         return {"ok": False, "error": "缺少有效结果"}, 400
 
-    cfg = payload.get("config") or {}
+    cfg = payload.get("config")
+    if not isinstance(cfg, dict):
+        cfg = {}
     image_name = _derive_upload_image_name(payload.get("image_name", ""))
     image_bytes = b""
     image_b64 = payload.get("image_base64") or ""
@@ -1155,7 +1201,8 @@ def status(tid):
     if task["status"] == "done":
         return redirect(f"/result/{tid}")
     if task["status"] == "error":
-        return f"<h2>出错</h2><p>{task.get('error')}</p><a href='/'>返回</a>"
+        message = html.escape(str(task.get("error", "")))
+        return f"<h2>出错</h2><p>{message}</p><a href='/'>返回</a>"
     elapsed = int(time.time() - task["ts"])
     return render_template_string(PAGE_STATUS, task_id=tid, elapsed=elapsed, asset_version=WEB_ASSET_VERSION)
 
@@ -1178,18 +1225,22 @@ def result(tid):
         render_data["image_url"] = f"/task_image/{tid}" if task.get("image_ready") else None
     else:
         render_data = result_data
+    try:
+        cfg_alpha = int(float(cfg.get("output_alpha", 1.0)) * 100)
+    except (TypeError, ValueError, OverflowError):
+        cfg_alpha = 100
     return render_template_string(
         PAGE_RESULT,
-        result_json=json.dumps(render_data),
-        config_json=json.dumps(cfg),
+        result_json=_json_for_script(render_data),
+        config_json=_json_for_script(cfg),
         task_id=tid,
-        image_name_json=json.dumps(task.get("image_name", "")),
+        image_name_json=_json_for_script(task.get("image_name", "")),
         asset_version=WEB_ASSET_VERSION,
-        count=result_data["elements_count"],
-        elapsed=result_data["elapsed_seconds"],
+        count=result_data.get("elements_count", len(result_data.get("elements") or [])),
+        elapsed=result_data.get("elapsed_seconds", 0),
         cfg_np=cfg.get("num_primitives", 400),
         cfg_scale=cfg.get("image_scale", 1.0),
-        cfg_alpha=int(cfg.get("output_alpha", 1.0) * 100),
+        cfg_alpha=cfg_alpha,
         cfg_stroke=cfg.get("algorithm") == "stroke",
         local_only=1 if LOCAL_ONLY else 0,
         max_primitives=MAX_PRIMITIVES,

@@ -218,6 +218,9 @@ def build_container_node_gia(result_data, image_name="", origin_x=None, origin_y
         cx, cy, w, h = geometry
         cx, cy = (_number(value, "图元中心") * ppu for value in (cx, cy))
         w, h = (_number(value, "图元尺寸", positive=True) * ppu for value in (w, h))
+        if shape == "triangle":
+            # 拟合模型是质心；容器 GIA 与 webui/ugc-tool 统一使用包围盒中心 + pivot 0.5。
+            cx, cy = lua_export._triangle_box_center(element, cx, cy, h)
         rotation = element.get("rotation") or {}
         if not isinstance(rotation, dict):
             rotation = {"z": rotation}
@@ -227,7 +230,7 @@ def build_container_node_gia(result_data, image_name="", origin_x=None, origin_y
             raise ValueError(f"第 {index} 个图元的图片资产 ID 无效")
         units.append(_control(guid, str(index), 83, parent=parent_id,
                               offset=(cx - parent_x, cy - parent_y), size=(w, h),
-                              pivot=(.5, 1 / 3 if shape == "triangle" else .5),
+                              pivot=(.5, .5),
                               rotation=angles, color=_packed_color(element), asset=asset))
 
     # 主资产就是容器节点模板；附件只含它的后代，不添加服务端包装层。

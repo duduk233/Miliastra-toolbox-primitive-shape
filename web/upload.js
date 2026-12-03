@@ -77,7 +77,9 @@
     anchor.href = URL.createObjectURL(blob);
     anchor.download = name;
     anchor.click();
-    URL.revokeObjectURL(anchor.href);
+    // 立即 revoke 在部分浏览器会取消尚未开始的下载，延迟释放更稳。
+    const url = anchor.href;
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   function blobToDataUrl(blob) {

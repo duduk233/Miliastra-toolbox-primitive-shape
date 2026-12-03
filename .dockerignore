@@ -1,5 +1,7 @@
 __pycache__
 *.pyc
+!gia/json_to_gia.pyc
+!gia/convert_to_classic.pyc
 *.pyo
 *.pyd
 .Python
@@ -34,3 +36,8 @@ win/build_windows.bat
 build/
 dist/
 *.spec
+
+# Host-only binaries and local artifacts
+tools/
+.workbuddy/
+.DS_Store

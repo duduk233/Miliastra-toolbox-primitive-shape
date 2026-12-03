@@ -38,6 +38,20 @@ class LuaExportTests(unittest.TestCase):
         text = lua_export.build_lua_export_text(result({"z": 0}))
         self.assertIn("parent:SetSizeDelta(IMG_WIDTH * scale, IMG_HEIGHT * scale)", text)
 
+    def test_triangle_uses_bbox_center_and_center_pivot(self):
+        data = {
+            "mode": "fill", "image_size": {"width": 100, "height": 80}, "config": {},
+            "elements": [{
+                "type": "triangle", "center": {"x": 10, "y": -20},
+                "size": {"width": 12, "height": 18},
+                "rotation": {"z": 45}, "color": "#123456", "alpha": 1.0,
+            }],
+        }
+        text = lua_export.build_lua_export_text(data)
+        self.assertIn("{2, 7.88, 62.12, 12.0, 18.0, 45.0, 1, 255},", text)
+        self.assertIn("image:SetPivot(0.5, 0.5)", text)
+        self.assertNotIn("1 / 3", text)
+
 
 if __name__ == '__main__':
     unittest.main()
