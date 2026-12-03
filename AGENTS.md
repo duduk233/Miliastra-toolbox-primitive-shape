@@ -150,5 +150,5 @@ Lua 导出复用同一套客户端运行时：每个图元实例化一个图片�
 3. 预设配置（图元 ID、尺寸等）定义在 `web/upload.js` 的 `PRESETS` 常量中
 4. 服务默认端口 5555
 5. Go primitive 可执行文件需放在 `tools/` 下，缺失时处理会失败
-6. Lua 导出是纯 Python 实现，不依赖 `.pyc`：`lua_export.py` 从拟合结果生成 `PALETTE/ELEMENTS` 版式，`gia_lua.py` 从素材组 GIA 生成 `ROOT/ELEMENTS` 版式；两者共用同一份客户端运行时与脚本头部的使用说明，改动任一处需保持说明一致
+6. Lua 导出是纯 Python 实现，不依赖 `.pyc`：`lua_export.py` 从拟合结果生成 `PALETTE/ELEMENTS` 版式，`gia_lua.py` 从素材组 GIA 生成 `ROOT/ELEMENTS` 版式；两者共用同一份客户端运行时与脚本头部的使用说明，改动任一处需保持说明一致。拟合结果里的 `center.y` 是顶部原点 Y 向上（`-screen_y`），`lua_export` 写 `ELEMENTS` 时必须换算成左下原点（`IMG_HEIGHT + center.y * pixel_per_unit`），不要直接把 `center.y` 写进记录
 

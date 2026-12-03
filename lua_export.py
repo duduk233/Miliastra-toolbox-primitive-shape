@@ -8,6 +8,8 @@
 
 坐标约定（导出到 Lua 后）：
     - 以原图左下角为原点，X 向右、Y 向上（与千星 UI 画布一致）；
+    - 模型里的 center.y 是「画布顶部原点、Y 向上」（即 -screen_y），
+      写记录时必须换算成左下原点：cy = IMG_HEIGHT + center.y * pixel_per_unit；
     - 单位为原图像素；运行时再乘以 BASE_SCALE / 自适应缩放；
     - 旋转角直接沿用元素 rotation.z（工具链已换算为 Y 轴向上约定，
       在 Unity 风格 UI 中绕 Z 正值即逆时针，无需再次取负）；
@@ -76,6 +78,7 @@ local PALETTE = {{
 -- 图元记录: {{kind, cx, cy, w, h, rotZ, colorIndex, alpha[, rotX, rotY]}}
 --   kind: 0=矩形 1=椭圆(圆拉伸) 2=三角形
 --   cx,cy: 图元中心，原图像素坐标，左下角原点、Y 向上
+--          （不是模型 center.y；模型 center.y=-screen_y，导出时已换算）
 --   w,h:   矩形/三角形为宽高；椭圆为直径(2*rx, 2*ry)
 --   rotZ:  旋转角(度)，绕各自身心；三角形轴心在其质心(0.5, 1/3)
 --   colorIndex: PALETTE 下标;  alpha: 0-255
@@ -178,6 +181,12 @@ function OnStart()
         end
     end
 
+    -- 宿主是专用空容器：固定为中心锚点、轴心，尺寸等于图案，保证子图元以画布中心为原点。
+    parent:SetAnchorMin(0.5, 0.5)
+    parent:SetAnchorMax(0.5, 0.5)
+    parent:SetPivot(0.5, 0.5)
+    parent:SetSizeDelta(IMG_WIDTH * scale, IMG_HEIGHT * scale)
+
     local startIndex = 1
     if SKIP_BACKGROUND then
         startIndex = BACKGROUND_COUNT + 1
@@ -256,7 +265,12 @@ def _rotation_xyz(element):
 
 
 def _element_geometry(element, kind):
-    """返回 (cx, cy, w, h)，单位为原图像素，cy 为左下原点 Y 向上。"""
+    """返回 (cx, cy, w, h)，单位为原图像素。
+
+    cy 沿用拟合模型的「画布顶部原点、Y 向上」约定（center.y = -screen_y）；
+    需要左下原点时由调用方加上 IMG_HEIGHT。client_ui_export 也复用本函数，
+    它需要保留这个模型约定。
+    """
     center = element.get("center") or {}
     size = element.get("size") or {}
     try:
@@ -344,6 +358,8 @@ def build_lua_export_text(result_data, image_name=""):
         cy *= pixel_per_unit
         w *= pixel_per_unit
         h *= pixel_per_unit
+        # 模型 center.y 是顶部原点 Y 向上（-screen_y），记录需要左下原点 Y 向上。
+        cy = img_h + cy
 
         rgb = _color_to_rgb(element)
         color_index = palette.index_for(rgb)

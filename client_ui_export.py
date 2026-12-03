@@ -194,6 +194,8 @@ def build_container_node_gia(result_data, image_name="", origin_x=None, origin_y
     root_children = [parent_id] if masked else image_ids
     units = [_control(root_id, name, 78, children=root_children, size=(width, height), template=True)]
     # 默认以所选原点为图案原点。启用裁剪时将图元重定位到裁剪控件下。
+    # element.center.y 是顶部原点 Y 向上（-screen_y），origin 是图片像素顶部原点
+    # Y 向下；容器空间 Y 向上，所以父坐标取 (ox, -oy)，子偏移为 (cx-ox, cy+oy)。
     parent_x, parent_y = ox, -oy
     if masked:
         center, size = mask.get("center") or {}, mask.get("size") or {}
