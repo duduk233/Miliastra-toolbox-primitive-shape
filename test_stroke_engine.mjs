@@ -175,6 +175,24 @@ await test("拟合质量：黑圆盘图 80 枚可达 20 dB 以上，150 枚更�
   for (let i = 3; i < rgba.length; i += 4) assert.equal(rgba[i], 255, "不透明模式输出 alpha 应为 255");
 });
 
+await test("软笔触：不透明输入默认也解 alpha，关闭后回到实心椭圆", () => {
+  const soft = runAll(disc, 80);
+  const solid = runAll(disc, 80, { params: { softStrokes: false } });
+  assert.ok(soft.s.shapes.some((st) => st.alpha < 0.999), "默认应出现半透明笔触");
+  for (const st of solid.s.shapes) assert.equal(st.alpha, 1, "softStrokes:false 应保持实色");
+  assert.ok(SE.psnr(soft.s) >= SE.psnr(solid.s) - 0.3, `软笔触不应明显变差 ${SE.psnr(soft.s).toFixed(2)} vs ${SE.psnr(solid.s).toFixed(2)}`);
+  // 软笔触只是笔触自身半透明：合成结果仍是不透明图
+  const rgba = SE.canvasToRgba(soft.s);
+  for (let i = 3; i < rgba.length; i += 4) assert.equal(rgba[i], 255);
+  // 目标定义不变：RGB 与实色模式逐像素一致（都合成到白底），软笔触只是多了恒为 255 的 alpha 目标
+  assert.equal(soft.s.C, 4);
+  assert.equal(solid.s.C, 3);
+  for (let p = 0; p < W * H; p++) {
+    for (let c = 0; c < 3; c++) assert.equal(soft.s.target[p * 4 + c], solid.s.target[p * 3 + c]);
+    assert.equal(soft.s.target[p * 4 + 3], 255);
+  }
+});
+
 await test("抗锯齿以像素中心取样，窄长画布上的旋转椭圆可覆盖全部扫描行", () => {
   const s = SE.create({ width: 3, height: 120, data: makeImage(3, 120, () => [20, 20, 20]), numPrimitives: 1 });
   const raster = SE._internals.rasterizeStamp;

@@ -11,14 +11,15 @@
   const DEFAULTS = {
     seed: 1,
     seedTrials: 12,              // 每个图元比较多少个误差加权的落笔点
-    refineRounds: 3,
+    refineRounds: 5,
     refineMinRadius: 0.5,        // 允许在单个像素内画点
-    colorStop: 34,               // 沿射线测量颜色相近区域时的 RGB 容差
+    colorStop: 22,               // 沿射线测量颜色相近区域时的 RGB 容差
     maxConsecutiveFails: 32,
     keepError: 0.5,              // 每单位平方覆盖率至少消掉的平方误差
     minAlpha: 1 / 255,
     alphaSlack: 16,              // 单位为 8 位 alpha，限制多笔叠加在半透明处的总超量
     spillShare: 0,               // 完全透明区内的新增 alpha 代价 / 该笔收益
+    softStrokes: true,           // 不透明输入也允许半透明笔触（目标仍合成到白底）
   };
   // 以中灰底 RGB 加 3/4 倍 alpha 平方差计分，恰等于黑、白底 RGB 平方误差的平均。
   const MID = 127.5;
@@ -123,7 +124,11 @@
     const H = Math.max(1, options.height | 0);
     const N = W * H;
     const transparent = Boolean(options.transparent);
-    const C = transparent ? 4 : 3;
+    // 不透明输入默认也解 alpha：目标不变（仍合成到白底），只是笔触可以是半透明的，
+    // 用来表达低对比度过渡。alpha 通道本身不计入误差。
+    const soft = !transparent && opt.softStrokes !== false;
+    const alphaMode = transparent || soft;
+    const C = alphaMode ? 4 : 3;
     const tileCols = Math.ceil(W / TILE);
     const tileCount = tileCols * Math.ceil(H / TILE);
     const s = {
@@ -146,17 +151,22 @@
       shapes: [], kept: 0, attempts: 0, fails: 0, sumSq: 0, finished: false,
     };
     const base = transparent ? MID : 255;
+    const alphaWeight = transparent ? ALPHA_WEIGHT : 0;
+    s.alphaMode = alphaMode;
+    s.alphaWeight = alphaWeight;
     for (let p = 0; p < N; p++) {
-      const opacity = options.data[4 * p + 3];
+      // RGB 目标始终按原始不透明度合成到底色上；软笔触模式只把 alpha 目标钉成 255
+      const rawOpacity = options.data[4 * p + 3];
+      const opacity = soft ? 255 : rawOpacity;
       s.origAlpha[p] = opacity;
       for (let c = 0; c < C; c++) {
         const cv = c === 3 ? 0 : base;
-        const target = c === 3 ? opacity : base + (options.data[4 * p + c] - base) * (opacity / 255);
+        const target = c === 3 ? opacity : base + (options.data[4 * p + c] - base) * (rawOpacity / 255);
         const i = p * C + c;
         s.target[i] = target;
         s.canvas[i] = cv;
         s.diff[i] = s.target[i] - cv;
-        s.sumSq += (c === 3 ? ALPHA_WEIGHT : 1) * s.diff[i] * s.diff[i];
+        s.sumSq += (c === 3 ? alphaWeight : 1) * s.diff[i] * s.diff[i];
       }
     }
     s.directions = buildDirections(s);
@@ -256,7 +266,7 @@
         const u = coverage[p], u2 = u * u, i = p * C;
         if (u === 0) continue;
         weight += u2;
-        if (s.transparent) {
+        if (s.alphaMode) {
           const targetAlpha = s.origAlpha[p], canvasAlpha = canvas[i + 3];
           const remaining = u * (255 - canvasAlpha);
           if (targetAlpha === 0 && u > 1 / 255) {
@@ -265,8 +275,8 @@
           } else if (targetAlpha > 0 && targetAlpha < 255 && remaining > 0) {
             cap = Math.min(cap, (targetAlpha + opt.alphaSlack - canvasAlpha) / remaining);
           }
-          curvature += ALPHA_WEIGHT * remaining * remaining;
-          linear += ALPHA_WEIGHT * remaining * diff[i + 3];
+          curvature += s.alphaWeight * remaining * remaining;
+          linear += s.alphaWeight * remaining * diff[i + 3];
         }
         for (let c = 0; c < 3; c++) {
           const cv = canvas[i + c], d = diff[i + c];
@@ -285,7 +295,7 @@
       linear += weight * meanCanvas[c] * meanDiff[c];
     }
     let alpha = 1;
-    if (s.transparent) {
+    if (s.alphaMode) {
       cap = Math.floor(cap * 255 + 1e-8) / 255;
       alpha = Math.round(fitOpacity(meanCanvas, meanDiff, curvature, linear, weight, cap) * 255) / 255;
       if (alpha <= 0 || alpha < opt.minAlpha) return 0;
@@ -334,7 +344,7 @@
             let error = 0;
             for (let c = 0; c < s.C; c++) {
               const d = s.diff[p * s.C + c];
-              error += (c === 3 ? ALPHA_WEIGHT : 1) * d * d;
+              error += (c === 3 ? s.alphaWeight : 1) * d * d;
             }
             s.pixelError[p] = error;
             sum += s.pixelError[p];
@@ -373,13 +383,15 @@
     const colorLimit = 3 * s.opt.colorStop ** 2 + Math.min(3 * 28 ** 2, error * 0.09);
     const residualLimit = 3 * 10 ** 2 + error * 0.45;
     const max = Math.min(0.65 * Math.max(s.W, s.H), 160);
+    // 软笔触模式下 alpha 通道只是笔触自身的透明度，不参与「颜色相近」判定
+    const channels = s.transparent ? s.C : 3;
     let distance = 1;
     for (; distance < max; distance += Math.max(1, Math.floor(distance / 9))) {
       const xx = Math.round(x + distance * dx), yy = Math.round(y + distance * dy);
       if (xx < 0 || xx >= s.W || yy < 0 || yy >= s.H) break;
       const i = (yy * s.W + xx) * s.C;
       let color = 0, residual = 0;
-      for (let c = 0; c < s.C; c++) {
+      for (let c = 0; c < channels; c++) {
         color += (s.target[i + c] - s.target[center + c]) ** 2;
         residual += (s.diff[i + c] - s.diff[center + c]) ** 2;
       }

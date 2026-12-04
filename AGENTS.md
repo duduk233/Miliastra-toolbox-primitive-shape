@@ -136,7 +136,7 @@ Lua 导出复用同一套客户端运行时：每个图元实例化一个图片�
 - 本地模式卡片里有「经典 / 笔触式」分段按钮（`#algorithmToggle`，`localStorage: shaper.algorithm`）；云端模式隐藏且强制 `algorithm: "wasm"`（云端没有笔触式实现）
 - **笔触式**使用 `web/stroke_engine.js`，纯 JavaScript，单 Worker，工作最长边 1024。按残差加权取 12 个落笔点，用 RGB 与 alpha 的结构张量估方向，沿切向、轴向和对角线测量区域宽度，比较不同大小的椭圆。胜者精修位置、角度和轴长。每次提交一枚，粗细笔共同竞争预算；Worker 消息仍为 `fit/progress/done`。
 - 拟合与最终调色共用四条亚像素扫描线的抗锯齿覆盖率。后者从上往下累计可见比例，按成图中的贡献调整每枚椭圆颜色。位置以左上为原点，像素中心在 `(x+0.5,y+0.5)`。
-- 只输出普通 `circle`（椭圆），`angle` 是图像坐标中 rx 轴的方向角（度），`packed_color = a<<24|r<<16|g<<8|b`。`resultsToElements` 取负得到编辑器逆时针角。PNG 模式允许量化到 8 位的不透明度；不透明模式保持实色图元。
+- 只输出普通 `circle`（椭圆），`angle` 是图像坐标中 rx 轴的方向角（度），`packed_color = a<<24|r<<16|g<<8|b`。`resultsToElements` 取负得到编辑器逆时针角。PNG 模式允许量化到 8 位的不透明度；不透明输入默认也解 alpha（`softStrokes`，目标仍合成到白底、alpha 通道不计入误差），设为 `false` 可回到实色图元。
 - PNG 输入用 `prepareStrokeTarget` 传直通 RGBA。引擎用黑、白底 RGB 平方误差的平均值评价每一笔，同时求解颜色和透明度。半透明像素的 alpha 超量默认最多 16/255，完全透明区受外溢限制。统计值 `stats.psnr` 为白底，透明任务另有 `stats.psnr_black`。
 - 调参入口是 `StrokeEngine.DEFAULTS` 与 `create({ params })`。同图、同种子可复现，Worker 分块大小不影响结果。`config.engine = "stroke-js"`、`config.algorithm = "stroke"`。云端无法重跑笔触式任务，结果页提示、本地重跑路径与 `POST /retry` 的 403 约束照旧。
 - 这是一种基于误差和局部方向的贪心椭圆拟合。更多纹理、渐隐形状和圆弧需要不同的素材与导出表示。回归运行 `node test_stroke_engine.mjs`，算法与坐标细节见 `tech.md`。
