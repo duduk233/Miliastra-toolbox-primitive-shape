@@ -10,8 +10,9 @@
 
   const DEFAULTS = {
     seed: 1,
-    seedTrials: 12,              // 每个图元比较多少个误差加权的落笔点
+    seedTrials: 12,              // 每轮最多新增多少个误差加权的落笔点
     refineRounds: 5,
+    polishRounds: 2,             // 成图后每笔再精修的轮数，0 只做最终调色
     refineMinRadius: 0.5,        // 允许在单个像素内画点
     colorStop: 22,               // 沿射线测量颜色相近区域时的 RGB 容差
     maxConsecutiveFails: 32,
@@ -25,6 +26,9 @@
   const MID = 127.5;
   const ALPHA_WEIGHT = 0.75;
   const TILE = 16;
+  const MAX_CANDIDATES = 48;
+  // 横向连续 16 像素的最小二乘统计量：权重、画布 RGB、残差 RGB、二次项、一次项、alpha 上限、空白权重。
+  const BLOCK_STRIDE = 11;
 
   function clamp(value, low, high) {
     return Math.max(low, Math.min(high, value));
@@ -49,9 +53,10 @@
     return Math.max(1, Math.round((Math.sqrt(4 * sigma * sigma + 1) - 1) / 2));
   }
 
-  // 三遍可分离盒式模糊。每次先读完整行写入 scratch，再按列写回 out。
-  function smooth(src, W, H, C, radius, scratch) {
-    const out = new Float32Array(src.length);
+  // 三遍可分离盒式模糊。纵向滑窗按行更新所有列，让读写都沿连续地址进行。
+  function smooth(src, W, H, C, radius, scratch, out) {
+    const stride = W * C;
+    const sums = new Float64Array(stride);
     const scale = 1 / (2 * radius + 1);
     for (let pass = 0; pass < 3; pass++) {
       const input = pass === 0 ? src : out;
@@ -67,15 +72,18 @@
           }
         }
       }
-      for (let x = 0; x < W; x++) {
-        for (let c = 0; c < C; c++) {
-          let sum = 0;
-          for (let k = -radius; k <= radius; k++) sum += scratch[(clamp(k, 0, H - 1) * W + x) * C + c];
-          for (let y = 0; y < H; y++) {
-            out[(y * W + x) * C + c] = sum * scale;
-            sum += scratch[(Math.min(y + radius + 1, H - 1) * W + x) * C + c] -
-              scratch[(Math.max(y - radius, 0) * W + x) * C + c];
-          }
+      sums.fill(0);
+      for (let k = -radius; k <= radius; k++) {
+        const row = clamp(k, 0, H - 1) * stride;
+        for (let i = 0; i < stride; i++) sums[i] += scratch[row + i];
+      }
+      for (let y = 0; y < H; y++) {
+        const add = Math.min(y + radius + 1, H - 1) * stride;
+        const remove = Math.max(y - radius, 0) * stride;
+        const row = y * stride;
+        for (let i = 0; i < stride; i++) {
+          out[row + i] = sums[i] * scale;
+          sums[i] += scratch[add + i] - scratch[remove + i];
         }
       }
     }
@@ -84,8 +92,9 @@
 
   function buildDirections(s) {
     const { W, H, N, C } = s;
-    const scratch = new Float32Array(N * C);
-    const blurred = smooth(s.target, W, H, C, 1, scratch);
+    // 画布和残差等方向场算好后再初始化，先借用它们做两次模糊的工作区。
+    const scratch = s.diff;
+    const blurred = smooth(s.target, W, H, C, 1, scratch, s.canvas);
     const tensor = new Float32Array(N * 3);
     for (let y = 0; y < H; y++) {
       for (let x = 0; x < W; x++) {
@@ -107,7 +116,8 @@
         tensor[j + 2] = xy;
       }
     }
-    const field = smooth(tensor, W, H, 3, 2, scratch);
+    // 横向结果已在 scratch 中，纵向可以直接覆盖原张量。
+    const field = smooth(tensor, W, H, 3, 2, scratch, tensor);
     const angle = new Float32Array(N);
     for (let p = 0; p < N; p++) {
       const xx = field[3 * p], yy = field[3 * p + 1], xy = field[3 * p + 2];
@@ -132,7 +142,9 @@
     const tileCols = Math.ceil(W / TILE);
     const tileCount = tileCols * Math.ceil(H / TILE);
     const s = {
-      W, H, N, C, opt, transparent, tileCols,
+      W, H, N, C, opt, transparent, tileCols, alphaMode,
+      alphaWeight: transparent ? ALPHA_WEIGHT : 0,
+      above: null, candidates: [],
       rnd: mulberry32(options.seed ?? opt.seed),
       total: Math.max(1, options.numPrimitives | 0),
       maskThreshold: options.maskThreshold ?? 127,
@@ -145,35 +157,49 @@
       tileCDF: new Float64Array(tileCount),
       spans: new Int32Array(H * 3),
       coverage: new Float32Array(N),
+      // 最后一个槽只用作部分覆盖段的临时空间。
+      blocks: new Float64Array(BLOCK_STRIDE * (1 + Math.ceil(N / TILE))),
       rowLimits: new Float64Array(8),
       meanDiff: new Float64Array(3),
       meanCanvas: new Float64Array(3),
       shapes: [], kept: 0, attempts: 0, fails: 0, sumSq: 0, finished: false,
     };
     const base = transparent ? MID : 255;
-    const alphaWeight = transparent ? ALPHA_WEIGHT : 0;
-    s.alphaMode = alphaMode;
-    s.alphaWeight = alphaWeight;
     for (let p = 0; p < N; p++) {
-      // RGB 目标始终按原始不透明度合成到底色上；软笔触模式只把 alpha 目标钉成 255
-      const rawOpacity = options.data[4 * p + 3];
-      const opacity = soft ? 255 : rawOpacity;
-      s.origAlpha[p] = opacity;
-      for (let c = 0; c < C; c++) {
-        const cv = c === 3 ? 0 : base;
-        const target = c === 3 ? opacity : base + (options.data[4 * p + c] - base) * (rawOpacity / 255);
-        const i = p * C + c;
-        s.target[i] = target;
-        s.canvas[i] = cv;
-        s.diff[i] = s.target[i] - cv;
-        s.sumSq += (c === 3 ? alphaWeight : 1) * s.diff[i] * s.diff[i];
+      // 软笔触仍将 RGB 合成到白底，只有 alpha 目标固定为 255。
+      const opacity = options.data[4 * p + 3];
+      s.origAlpha[p] = soft ? 255 : opacity;
+      for (let c = 0; c < 3; c++) {
+        s.target[p * C + c] = base + (options.data[4 * p + c] - base) * (opacity / 255);
       }
+      if (alphaMode) s.target[p * C + 3] = s.origAlpha[p];
     }
     s.directions = buildDirections(s);
+    clearCanvas(s);
+    refreshResidual(s);
     updateTiles(s, 0, 0, W, H);
     return s;
   }
 
+  function clearCanvas(s) {
+    s.canvas.fill(s.transparent ? MID : 255);
+    if (s.alphaMode) {
+      for (let i = 3; i < s.canvas.length; i += 4) s.canvas[i] = 0;
+    }
+    s.blocks.fill(NaN);
+  }
+
+  function refreshResidual(s) {
+    let sum = 0;
+    for (let p = 0; p < s.N; p++) {
+      for (let c = 0; c < s.C; c++) {
+        const i = p * s.C + c;
+        s.diff[i] = s.target[i] - s.canvas[i];
+        sum += (c === 3 ? s.alphaWeight : 1) * s.diff[i] * s.diff[i];
+      }
+    }
+    s.sumSq = sum;
+  }
 
   // 四条亚像素扫描线各自求精确的水平覆盖长度，交集中的整像素直接填 1。
   function rasterizeStamp(s, st) {
@@ -252,45 +278,100 @@
     return (low + high) / 2;
   }
 
-  // 在椭圆实际覆盖的像素上解 source-over 最小二乘。每个候选只需扫描一次来打分。
+  function invalidateBlocks(s, start, end) {
+    for (let b = Math.floor(start / TILE); b <= Math.floor(end / TILE); b++) {
+      s.blocks[b * BLOCK_STRIDE] = NaN;
+    }
+  }
+
+  // 把一段像素对 source-over 最小二乘的贡献写入指定槽。成图精修时，画布只含
+  // 当前笔以下的图层，diff 是从成图中移除当前笔后的残差，覆盖率要乘上层透射率。
+  function sumBlock(s, start, end, b) {
+    const { blocks, canvas, diff, C, opt, coverage, above } = s;
+    let cr = 0, cg = 0, cb = 0, dr = 0, dg = 0, db = 0;
+    let weight = 0, curvature = 0, linear = 0, cap = 1, emptyWeight = 0;
+    for (let p = start; p < end; p++) {
+      const u = coverage[p] * (above ? visibility(above, p) : 1);
+      if (u === 0) continue;
+      const u2 = u * u, i = p * C;
+      weight += u2;
+      if (s.transparent) {
+        const targetAlpha = s.origAlpha[p], remaining = u * (255 - canvas[i + 3]);
+        if (targetAlpha === 0) {
+          if (opt.spillShare === 0) {
+            // 抗锯齿边缘单笔不足一级时，也要约束多笔叠加后的总量。
+            if (coverage[p] > 1 / 255) return false;
+            if (remaining > 0) cap = Math.min(cap, (diff[i + 3] + 1) / remaining);
+          } else if (coverage[p] > 1 / 255) emptyWeight += u2;
+        } else if (targetAlpha < 255 && remaining > 0) {
+          cap = Math.min(cap, (diff[i + 3] + opt.alphaSlack) / remaining);
+        }
+        if (cap < opt.minAlpha) return false;
+        curvature += s.alphaWeight * remaining * remaining;
+        linear += s.alphaWeight * remaining * diff[i + 3];
+      }
+      const r = canvas[i], g = canvas[i + 1], blue = canvas[i + 2];
+      const rd = diff[i], gd = diff[i + 1], bd = diff[i + 2];
+      cr += u2 * r;
+      cg += u2 * g;
+      cb += u2 * blue;
+      dr += u * rd;
+      dg += u * gd;
+      db += u * bd;
+      curvature += u2 * (r * r + g * g + blue * blue);
+      linear -= u * (r * rd + g * gd + blue * bd);
+    }
+    blocks[b] = weight;
+    blocks[b + 1] = cr;
+    blocks[b + 2] = cg;
+    blocks[b + 3] = cb;
+    blocks[b + 4] = dr;
+    blocks[b + 5] = dg;
+    blocks[b + 6] = db;
+    blocks[b + 7] = curvature;
+    blocks[b + 8] = linear;
+    blocks[b + 9] = cap;
+    blocks[b + 10] = emptyWeight;
+    return true;
+  }
+
   function applyStamp(s, st, commit) {
-    const { W, C, canvas, diff, spans, coverage, meanCanvas, meanDiff, opt } = s;
+    const { W, spans, coverage, meanCanvas, meanDiff, opt, blocks } = s;
     const rows = rasterizeStamp(s, st);
-    meanCanvas.fill(0);
-    meanDiff.fill(0);
+    // 椭圆在每条扫描线上都是连续区间，两端全覆盖就能复用整段统计量。
+    // 边缘像素仍按四条扫描线的实际覆盖率逐个计算。
+    let cr = 0, cg = 0, cb = 0, dr = 0, dg = 0, db = 0;
     let weight = 0, curvature = 0, linear = 0, cap = 1, emptyWeight = 0;
     for (let k = 0; k < rows; k++) {
       const row = spans[3 * k] * W;
-      const end = row + spans[3 * k + 2];
-      for (let p = row + spans[3 * k + 1]; p <= end; p++) {
-        const u = coverage[p], u2 = u * u, i = p * C;
-        if (u === 0) continue;
-        weight += u2;
-        if (s.alphaMode) {
-          const targetAlpha = s.origAlpha[p], canvasAlpha = canvas[i + 3];
-          const remaining = u * (255 - canvasAlpha);
-          if (targetAlpha === 0 && u > 1 / 255) {
-            if (opt.spillShare === 0) return 0;
-            emptyWeight += u2;
-          } else if (targetAlpha > 0 && targetAlpha < 255 && remaining > 0) {
-            cap = Math.min(cap, (targetAlpha + opt.alphaSlack - canvasAlpha) / remaining);
-          }
-          curvature += s.alphaWeight * remaining * remaining;
-          linear += s.alphaWeight * remaining * diff[i + 3];
-        }
-        for (let c = 0; c < 3; c++) {
-          const cv = canvas[i + c], d = diff[i + c];
-          meanCanvas[c] += u2 * cv;
-          meanDiff[c] += u * d;
-          curvature += u2 * cv * cv;
-          linear -= u * cv * d;
-        }
+      const end = row + spans[3 * k + 2] + 1;
+      for (let p = row + spans[3 * k + 1]; p < end;) {
+        const next = end - p < TILE ? end : p + TILE - p % TILE;
+        const full = next - p === TILE && coverage[p] === 1 && coverage[next - 1] === 1;
+        const b = full ? (p / TILE) * BLOCK_STRIDE : blocks.length - BLOCK_STRIDE;
+        if ((!full || Number.isNaN(blocks[b])) && !sumBlock(s, p, next, b)) return 0;
+        weight += blocks[b];
+        cr += blocks[b + 1];
+        cg += blocks[b + 2];
+        cb += blocks[b + 3];
+        dr += blocks[b + 4];
+        dg += blocks[b + 5];
+        db += blocks[b + 6];
+        curvature += blocks[b + 7];
+        linear += blocks[b + 8];
+        cap = Math.min(cap, blocks[b + 9]);
+        emptyWeight += blocks[b + 10];
+        p = next;
       }
     }
     if (weight === 0 || cap < opt.minAlpha) return 0;
+    meanCanvas[0] = cr / weight;
+    meanCanvas[1] = cg / weight;
+    meanCanvas[2] = cb / weight;
+    meanDiff[0] = dr / weight;
+    meanDiff[1] = dg / weight;
+    meanDiff[2] = db / weight;
     for (let c = 0; c < 3; c++) {
-      meanCanvas[c] /= weight;
-      meanDiff[c] /= weight;
       curvature -= weight * meanCanvas[c] * meanCanvas[c];
       linear += weight * meanCanvas[c] * meanDiff[c];
     }
@@ -312,24 +393,32 @@
     if (commit) {
       st.color = color;
       st.alpha = alpha;
-      let x0 = W, x1 = 0;
-      for (let k = 0; k < rows; k++) {
-        const row = spans[3 * k] * W, xa = spans[3 * k + 1], xb = spans[3 * k + 2];
-        x0 = Math.min(x0, xa);
-        x1 = Math.max(x1, xb + 1);
-        for (let p = row + xa; p <= row + xb; p++) {
-          const a = coverage[p] * alpha;
-          for (let c = 0; c < C; c++) {
-            const i = p * C + c, source = c === 3 ? 255 : color[c];
-            canvas[i] += a * (source - canvas[i]);
-            diff[i] = s.target[i] - canvas[i];
-          }
-        }
-      }
-      s.sumSq -= gain;
-      updateTiles(s, x0, spans[0], x1, spans[(rows - 1) * 3] + 1);
+      paintStamp(s, st, rows);
+      if (!s.above) s.sumSq -= gain;
     }
     return gain;
+  }
+
+  function paintStamp(s, st, rows) {
+    const { W, C, canvas, diff, spans, coverage, above } = s;
+    let x0 = W, x1 = 0;
+    for (let k = 0; k < rows; k++) {
+      const row = spans[3 * k] * W, xa = spans[3 * k + 1], xb = spans[3 * k + 2];
+      invalidateBlocks(s, row + xa, row + xb);
+      x0 = Math.min(x0, xa);
+      x1 = Math.max(x1, xb + 1);
+      for (let p = row + xa; p <= row + xb; p++) {
+        const a = coverage[p] * st.alpha;
+        const visible = above ? visibility(above, p) : 1;
+        for (let c = 0; c < C; c++) {
+          const i = p * C + c, source = c === 3 ? 255 : st.color[c];
+          const change = a * (source - canvas[i]);
+          canvas[i] += change;
+          diff[i] = above ? diff[i] - change * visible : s.target[i] - canvas[i];
+        }
+      }
+    }
+    if (!above) updateTiles(s, x0, spans[0], x1, spans[(rows - 1) * 3] + 1);
   }
 
   // 每块缓存剩余误差。落一笔后，只刷新其围盒碰到的块。
@@ -424,15 +513,23 @@
     visit({ cx: x + 0.5, cy: y + 0.5, rx: 0.5, ry: 0.5, angle: 0 });
   }
 
+  function copyGeometry(dst, src) {
+    dst.cx = src.cx;
+    dst.cy = src.cy;
+    dst.rx = src.rx;
+    dst.ry = src.ry;
+    dst.angle = src.angle;
+  }
+
   function refineStamp(s, best, gain) {
     const min = s.opt.refineMinRadius;
     const maxWidth = Math.max(min, Math.min(s.W, s.H) * 0.7);
     const maxLength = Math.max(min, Math.max(s.W, s.H) * 0.7);
-    const trial = { ...best };
+    const trial = {};
     function tryMove(key, step) {
       let moved = false;
       for (let i = 0; i < 4; i++) {
-        Object.assign(trial, best);
+        copyGeometry(trial, best);
         trial[key] += step;
         trial.ry = clamp(trial.ry, min, maxWidth);
         trial.rx = clamp(trial.rx, trial.ry, maxLength);
@@ -441,7 +538,7 @@
         if (trial[key] === best[key]) break;
         const next = applyStamp(s, trial, false);
         if (next <= gain) break;
-        Object.assign(best, trial);
+        copyGeometry(best, trial);
         gain = next;
         moved = true;
       }
@@ -449,12 +546,27 @@
     }
     const steps = { ry: Math.max(0.25, best.ry * 0.3), rx: Math.max(0.4, best.rx * 0.3),
       angle: Math.PI / 9, cx: Math.max(0.4, best.ry * 0.4), cy: Math.max(0.4, best.ry * 0.4) };
-    for (let round = 0; round < s.opt.refineRounds; round++) {
-      for (const key of Object.keys(steps)) {
+    // 成图中的细调从较小步长开始。长椭圆的角度步长随长宽比缩小。
+    if (s.above) {
+      steps.ry = Math.max(0.16, best.ry * 0.08);
+      steps.rx = Math.max(0.22, best.rx * 0.08);
+      steps.cx = steps.cy = Math.max(0.17, best.ry * 0.07);
+      steps.angle = Math.min(0.16, steps.ry / best.rx);
+    }
+    const rounds = s.above ? s.opt.polishRounds : s.opt.refineRounds;
+    const keys = Object.keys(steps);
+    for (let round = 0; round < rounds; round++) {
+      for (const key of keys) {
         if (!tryMove(key, steps[key])) tryMove(key, -steps[key]);
         steps[key] *= 0.5;
       }
     }
+    return gain;
+  }
+
+  function stampExtent(st) {
+    const cos = Math.cos(st.angle), sin = Math.sin(st.angle);
+    return { x: Math.hypot(st.rx * cos, st.ry * sin), y: Math.hypot(st.rx * sin, st.ry * cos) };
   }
 
   function runStroke(s) {
@@ -464,26 +576,46 @@
       s.tileCDF[i] = total;
     }
     if (total <= s.opt.keepError) return -1;
-    let best = null, gain = 0;
-    const visit = (st) => {
-      const score = applyStamp(s, st, false);
-      if (score > gain) {
-        best = st;
-        gain = score;
-      }
-    };
-    for (let k = 0; k < s.opt.seedTrials; k++) regionStamps(s, pickSeed(s, total), visit);
-    if (!best) return 0;
+    // 每个落笔点保留一个胜者。没有和新笔触碰到同一像素的候选，其收益仍然有效。
+    const candidates = s.candidates;
+    // 保留的候选够一轮时，减少 1/3 的新采样，仍持续探索其他区域。
+    const trials = candidates.length >= s.opt.seedTrials ? Math.ceil(s.opt.seedTrials * 2 / 3) : s.opt.seedTrials;
+    for (let k = 0; k < trials; k++) {
+      let winner = null, gain = 0;
+      regionStamps(s, pickSeed(s, total), (st) => {
+        const score = applyStamp(s, st, false);
+        if (score > gain) {
+          winner = st;
+          gain = score;
+        }
+      });
+      if (winner) candidates.push({ st: winner, gain, extent: stampExtent(winner) });
+    }
+    if (!candidates.length) return 0;
+    candidates.sort((a, b) => b.gain - a.gain);
+    if (candidates.length > MAX_CANDIDATES) candidates.length = MAX_CANDIDATES;
+    const { st: best, gain } = candidates.shift();
     refineStamp(s, best, gain);
     if (!applyStamp(s, best, true)) return 0;
+    const bounds = stampExtent(best);
+    // 两个椭圆相隔不足一个像素时，抗锯齿仍可能让它们影响同一个像素。
+    s.candidates = candidates.filter(({ st, extent }) =>
+      Math.abs(st.cx - best.cx) >= bounds.x + extent.x + 1 ||
+      Math.abs(st.cy - best.cy) >= bounds.y + extent.y + 1);
     s.shapes.push(best);
     return 1;
   }
 
+  // 完全不透明的覆盖单独计数，便于之后移除当前笔时恢复被遮住的层，避免除以零。
+  function visibility(above, p) {
+    return above.opaque[p] ? 0 : above.transmittance[p];
+  }
 
   // 从顶层向下求每个图元仍可见的比例，并据此重新解一次源色。
-  function polishColors(s) {
-    const transmittance = new Float32Array(s.N).fill(1);
+  function polishColors(s, above) {
+    const { transmittance, opaque } = above;
+    transmittance.fill(1);
+    opaque.fill(0);
     for (let j = s.shapes.length - 1; j >= 0; j--) {
       const st = s.shapes[j], rows = rasterizeStamp(s, st);
       const sum = s.meanDiff;
@@ -492,7 +624,7 @@
       for (let k = 0; k < rows; k++) {
         const row = s.spans[3 * k] * s.W, end = row + s.spans[3 * k + 2];
         for (let p = row + s.spans[3 * k + 1]; p <= end; p++) {
-          const w = transmittance[p] * s.coverage[p] * st.alpha;
+          const w = visibility(above, p) * s.coverage[p] * st.alpha;
           norm += w * w;
           for (let c = 0; c < 3; c++) sum[c] += w * s.diff[p * s.C + c];
         }
@@ -509,8 +641,10 @@
       for (let k = 0; k < rows; k++) {
         const row = s.spans[3 * k] * s.W, end = row + s.spans[3 * k + 2];
         for (let p = row + s.spans[3 * k + 1]; p <= end; p++) {
-          const w = transmittance[p] * s.coverage[p] * st.alpha;
-          transmittance[p] -= w;
+          const a = s.coverage[p] * st.alpha;
+          const w = visibility(above, p) * a;
+          if (a === 1) opaque[p]++;
+          else transmittance[p] *= 1 - a;
           for (let c = 0; c < 3; c++) {
             const i = p * s.C + c;
             s.canvas[i] += w * delta[c];
@@ -519,6 +653,53 @@
         }
       }
     }
+  }
+
+  // 从成图中撤掉一笔。旧笔对最终像素的贡献 v = 上层透射率 × alpha × (源色 - 底色)。
+  // 撤销后残差变成 d + v，旧笔收益为 (d + v)² - d²，可与新候选直接比较。
+  function removeStamp(s, st) {
+    const { above, spans, coverage, W, C, canvas, diff } = s;
+    const rows = rasterizeStamp(s, st);
+    let gain = 0;
+    for (let k = 0; k < rows; k++) {
+      const row = spans[3 * k] * W;
+      const start = row + spans[3 * k + 1], end = row + spans[3 * k + 2];
+      invalidateBlocks(s, start, end);
+      for (let p = start; p <= end; p++) {
+        const a = coverage[p] * st.alpha;
+        if (a === 1) above.opaque[p]--;
+        else above.transmittance[p] /= 1 - a;
+        const w = a * visibility(above, p);
+        for (let c = 0; c < C; c++) {
+          const i = p * C + c, source = c === 3 ? 255 : st.color[c];
+          const v = w * (source - canvas[i]);
+          gain += (c === 3 ? s.alphaWeight : 1) * v * (2 * diff[i] + v);
+          diff[i] += v;
+        }
+      }
+    }
+    return gain;
+  }
+
+  function polish(s) {
+    const above = { transmittance: new Float64Array(s.N), opaque: new Uint16Array(s.N) };
+    polishColors(s, above);
+    if (s.opt.polishRounds <= 0 || s.opt.refineRounds <= 0) return;
+
+    // 从底向顶重画，保留整张成图的残差。每次只替换当前一笔，上层的遮挡不变。
+    s.above = above;
+    clearCanvas(s);
+    for (const st of s.shapes) {
+      const previous = Math.max(0, removeStamp(s, st));
+      const trial = { ...st };
+      const initial = Math.max(previous, applyStamp(s, trial, false));
+      const gain = refineStamp(s, trial, initial);
+      if (gain > previous && applyStamp(s, trial, true)) Object.assign(st, trial);
+      else paintStamp(s, st, rasterizeStamp(s, st));
+    }
+    s.above = null;
+    refreshResidual(s);
+    polishColors(s, above);
   }
 
   function step(s, maxStamps) {
@@ -530,7 +711,7 @@
       s.fails = kept === 0 ? s.fails + 1 : 0;
       if (kept < 0 || s.kept >= s.total || s.fails >= s.opt.maxConsecutiveFails) {
         s.finished = true;
-        if (s.kept) polishColors(s);
+        if (s.kept) polish(s);
       }
     }
     return { added: s.kept - start, done: s.kept, total: s.total, finished: s.finished, layer: 0 };

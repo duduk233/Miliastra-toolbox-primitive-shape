@@ -216,6 +216,86 @@ await test("PNG 已经画满 alpha 的区域仍可修正颜色", () => {
   assert.deepEqual(Array.from(s.canvas.subarray(i, i + 4)), [230, 80, 30, 255]);
 });
 
+await test("整段缓存：重叠落笔后重新评分，预测收益与实际误差下降一致", () => {
+  const { applyStamp } = SE._internals;
+  const width = 83, height = 47; // 每行起点与 16 像素缓存块错开
+  const data = makeImage(width, height, (x, y) => [30 + x * 2, 40 + y * 3, 70, 125]);
+  for (const transparent of [false, true]) {
+    const s = SE.create({ width, height, data, transparent, numPrimitives: 2 });
+    const first = { cx: 29, cy: 22, rx: 28, ry: 12, angle: 0.25 };
+    const second = { cx: 48, cy: 25, rx: 34, ry: 14, angle: -0.35 };
+    const error = () => s.diff.reduce((sum, d, i) =>
+      sum + (i % s.C === 3 ? s.alphaWeight : 1) * d * d, 0);
+    const before = applyStamp(s, second, false);
+    assert.ok(applyStamp(s, first, true) > 0);
+    const predicted = applyStamp(s, second, false);
+    assert.ok(predicted > 0 && predicted !== before);
+    const old = error();
+    assert.equal(applyStamp(s, second, true), predicted);
+    assert.ok(Math.abs(old - error() - predicted) < predicted * 1e-5);
+  }
+});
+
+await test("成图精修：相同预算下改善交叠笔触，导出图元重绘后与报告误差一致", () => {
+  const width = 83, height = 47;
+  const data = makeImage(width, height, (x, y) => {
+    const stripe = Math.abs(x * 0.35 + 8 - y) < 3.5, bar = Math.abs(x - 42) < 4;
+    const color = stripe ? [248, 240, 255] : bar ? [20, 30, 60] : [50 + 2 * x, 170, 220 - 3 * y];
+    const border = x < 3 || x >= width - 3 || y < 4 || y >= height - 4;
+    return [...color, border ? 0 : stripe || bar ? 255 : 55 + 2 * x];
+  });
+  for (const mode of ["solid", "soft", "png"]) {
+    const fit = (params, chunk) => {
+      const s = SE.create({ width, height, data, numPrimitives: 96, seed: 1, transparent: mode === "png",
+        params: { softStrokes: mode !== "solid", ...params } });
+      SE.run(s, chunk);
+      return s;
+    };
+    const plain = fit({ polishRounds: 0 }, 13);
+    const s = fit({}, 1);
+    assert.equal(s.kept, plain.kept);
+    assert.ok(SE.psnr(s) > SE.psnr(plain) + 0.25, mode + " 精修应降低误差");
+    // 只读导出的坐标和 8 位颜色，按底到顶合成，检查最终画布与统计值。
+    const out = SE.finish(s);
+    const pixels = new Float64Array(s.N * s.C).fill(s.transparent ? 127.5 : 255);
+    if (s.C === 4) for (let i = 3; i < pixels.length; i += 4) pixels[i] = 0;
+    for (const sh of out.shapes) {
+      const rows = SE._internals.rasterizeStamp(s, { ...sh, angle: sh.angle * Math.PI / 180 });
+      const q = sh.packed_color, source = [(q >>> 16) & 255, (q >>> 8) & 255, q & 255, 255];
+      for (let k = 0; k < rows; k++) {
+        const row = s.spans[3 * k] * width;
+        for (let p = row + s.spans[3 * k + 1]; p <= row + s.spans[3 * k + 2]; p++) {
+          const a = s.coverage[p] * (q >>> 24) / 255;
+          for (let c = 0; c < s.C; c++) {
+            const i = p * s.C + c;
+            pixels[i] += a * (source[c] - pixels[i]);
+          }
+        }
+      }
+    }
+    let sq = 0, drift = 0;
+    for (let i = 0; i < pixels.length; i++) {
+      sq += (i % s.C === 3 ? s.alphaWeight : 1) * (s.target[i] - pixels[i]) ** 2;
+      drift += (s.canvas[i] - pixels[i]) ** 2;
+    }
+    // finish 会把位置、半轴和角度四舍五入至小数点后四位。
+    assert.ok(Math.sqrt(drift / pixels.length) < 0.1, mode + " 重绘偏差过大");
+    assert.ok(Math.abs(sq / (s.N * 3) - out.mse) < out.mse * 0.005, mode + " MSE 不一致");
+  }
+});
+
+await test("PNG 细缝：多笔抗锯齿边缘叠加在透明像素上的 alpha 不超过一级", () => {
+  const data = makeImage(W, H, (x, y) => {
+    const v = (x + y) * 2;
+    return [v, 99 + Math.sin(v / 35) * 90, 134, x % 10 === 0 ? 0 : y > H / 2 ? 255 : 25];
+  });
+  const { s } = runAll(data, 100, { transparent: true, seed: 3 });
+  for (let i = 3; i < data.length; i += 4) {
+    const slack = data[i] === 0 ? 1 : SE.DEFAULTS.alphaSlack;
+    assert.ok(s.canvas[i] <= data[i] + slack + 1e-4, `alpha 超限 ${data[i]} → ${s.canvas[i]}`);
+  }
+});
+
 await test("半透明阴影与实心字共存时，黑白底均还原，叠印受逐像素 alpha 上限约束", () => {
   const pixels = makeImage(W, H, (x, y) => {
     if (x < 5 || x > 58 || y < 8 || y > 55) return [0, 0, 0, 0];
